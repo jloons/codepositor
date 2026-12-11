@@ -33,10 +33,10 @@ jobs:
         run: |
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config g++ \
-            qtbase5-dev qtbase5-dev-tools libqt5svg5-dev \
+            cmake ninja-build pkg-config g++ perl libxml-perl liblist-moreutils-perl \
+            qtbase5-dev qtbase5-dev-tools libqt5svg5-dev qtwayland5 \
             libyaml-cpp-dev libfftw3-dev libsndfile1-dev libsamplerate0-dev \
-            libmp3lame-dev libogg-dev libvorbis-dev libasound2-dev \
+            libmp3lame-dev libogg-dev libvorbis-dev libasound2-dev libfluidsynth-dev \
             libpulse-dev libsdl2-dev liblilv-dev lv2-dev ladspa-sdk
 
       - name: Determine release version
