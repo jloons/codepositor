@@ -25,7 +25,7 @@ if(CMAKE_VERSION VERSION_GREATER_EQUAL 4.5)
 	cmake_diagnostic(SET CMD_NON_TARGET_DIRECTIVE WARN)
 endif()
 
-PROJECT(lmms)
+PROJECT(codepositor)
 
 SET(CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake/modules" ${CMAKE_MODULE_PATH})
 SET(LMMS_BINARY_DIR ${CMAKE_BINARY_DIR})
@@ -59,10 +59,10 @@ STRING(TOUPPER          "${CMAKE_PROJECT_NAME}" PROJECT_NAME_UCASE)
 
 SET(PROJECT_YEAR 2026)
 
-SET(PROJECT_AUTHOR      "LMMS Developers")
-SET(PROJECT_URL         "https://lmms.io")
-SET(PROJECT_EMAIL       "lmms-devel@lists.sourceforge.net")
-SET(PROJECT_DESCRIPTION "${PROJECT_NAME_UCASE} - Free music production software")
+SET(PROJECT_AUTHOR      "Codepositor Contributors & LMMS Developers")
+SET(PROJECT_URL         "https://github.com/jloons/codepositor")
+SET(PROJECT_EMAIL       "")
+SET(PROJECT_DESCRIPTION "Codepositor - Code-first music production DAW")
 SET(PROJECT_COPYRIGHT   "2008-${PROJECT_YEAR} ${PROJECT_AUTHOR}")
 SET(VERSION_MAJOR       "1")
 SET(VERSION_MINOR       "3")
@@ -685,6 +685,30 @@ endif()
 # check for libsamplerate
 FIND_PACKAGE(Samplerate 0.1.8 MODULE REQUIRED)
 
+# check for yaml-cpp (used for YAML project format and CLI output)
+find_package(yaml-cpp CONFIG QUIET)
+if(NOT yaml-cpp_FOUND AND PKG_CONFIG_FOUND)
+	pkg_check_modules(YAML_CPP IMPORTED_TARGET QUIET yaml-cpp)
+	if(YAML_CPP_FOUND)
+		add_library(yaml-cpp::yaml-cpp ALIAS PkgConfig::YAML_CPP)
+		set(yaml-cpp_FOUND TRUE)
+	endif()
+endif()
+if(NOT yaml-cpp_FOUND)
+	include(FetchContent)
+	set(YAML_CPP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+	set(YAML_CPP_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+	set(YAML_CPP_BUILD_CONTRIB OFF CACHE BOOL "" FORCE)
+	set(YAML_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+	FetchContent_Declare(
+		yaml-cpp
+		GIT_REPOSITORY https://github.com/jbeder/yaml-cpp.git
+		GIT_TAG 0.8.0
+		GIT_SHALLOW TRUE
+	)
+	FetchContent_MakeAvailable(yaml-cpp)
+endif()
+
 IF(NOT CMAKE_BUILD_TYPE)
 	message(STATUS "Setting build type to 'Release' as none was specified.")
 	set(CMAKE_BUILD_TYPE Release CACHE STRING "Choose the type of build." FORCE)
@@ -836,7 +860,7 @@ IF(LMMS_BUILD_LINUX)
 		"${CMAKE_BINARY_DIR}/lmmsconfig.h"
 		"${CMAKE_BINARY_DIR}/lmmsversion.h"
 		"${CMAKE_SOURCE_DIR}/src/gui/embed.cpp"
-		DESTINATION "include/lmms/")
+		DESTINATION "include/codepositor/")
 ENDIF(LMMS_BUILD_LINUX)
 
 #

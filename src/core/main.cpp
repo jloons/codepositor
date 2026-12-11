@@ -56,6 +56,7 @@
 #include <csignal>  // To register the signal handler
 
 #include "MainApplication.h"
+#include "CodepositorCli.h"
 #include "ConfigManager.h"
 #include "DataFile.h"
 #include "NotePlayHandle.h"
@@ -139,7 +140,7 @@ inline void loadTranslation( const QString & tname,
 
 void printVersion( char *executableName )
 {
-	printf("LMMS %s\n(%s %s, Qt %s, %s)\n\n"
+	printf("Codepositor Studio %s\n(%s %s, Qt %s, %s)\n\n"
 		"Build options:\n%s\n\n"
 		"Copyright (c) %s\n\n"
 		"This program is free software; you can redistribute it and/or\n"
@@ -156,56 +157,22 @@ void printVersion( char *executableName )
 
 void printHelp()
 {
-	printf( "LMMS %s\n"
+	printf( "Codepositor Studio %s\n"
 		"Copyright (c) %s\n\n"
-		"Usage: lmms [global options...] [<action> [action parameters...]]\n\n"
-		"Actions:\n"
-		"  <no action> [options...] [<project>]  Start LMMS in normal GUI mode\n"
-		"  dump <in>                             Dump XML of compressed file <in>\n"
-		"  compress <in>                         Compress file <in>\n"
-		"  render <project> [options...]         Render given project file\n"
-		"  rendertracks <project> [options...]   Render each track to a different file\n"
-		"  upgrade <in> [out]                    Upgrade file <in> and save as <out>\n"
-		"                                        Standard out is used if no output file\n"
-		"                                        is specified\n"
-		"  makebundle <in> [out]                 Make a project bundle from the project\n"
-		"                                        file <in> saving the resulting bundle\n"
-		"                                        as <out>\n"
-		"\nGlobal options:\n"
+		"Usage: codepositor-studio [options...] [<project-dir|project.yaml|project.mmpz>]\n"
+		"       For headless CLI commands, use the 'codepositor' binary.\n\n"
+		"Global options:\n"
 		"      --allowroot                Bypass root user startup check (use with\n"
 		"          caution).\n"
 		"  -c, --config <configfile>      Get the configuration from <configfile>\n"
 		"  -h, --help                     Show this usage information and exit.\n"
 		"  -v, --version                  Show version information and exit.\n"
-		"\nOptions if no action is given:\n"
+		"\nGUI options:\n"
 		"      --geometry <geometry>      Specify the size and position of\n"
 		"          the main window\n"
 		"          geometry is <xsizexysize+xoffset+yoffsety>.\n"
 		"      --import <in> [-e]         Import MIDI or Hydrogen file <in>.\n"
-		"          If -e is specified lmms exits after importing the file.\n"
-		"\nOptions for \"render\" and \"rendertracks\":\n"
-		"  -a, --float                    Use 32bit float bit depth\n"
-		"  -b, --bitrate <bitrate>        Specify output bitrate in KBit/s\n"
-		"          Default: 160.\n"
-		"  -f, --format <format>         Specify format of render-output where\n"
-		"          Format is either 'wav', 'flac', 'ogg' or 'mp3'.\n"
-		"  -l, --loop                     Render as a loop\n"
-		"  -m, --mode                     Stereo mode used for MP3 export\n"
-		"          Possible values: s, j, m\n"
-		"            s: Stereo\n"
-		"            j: Joint Stereo\n"
-		"            m: Mono\n"
-		"          Default: j\n"
-		"  -o, --output <path>            Render into <path>\n"
-		"          For \"render\", provide a file path\n"
-		"          For \"rendertracks\", provide a directory path\n"
-		"          If not specified, render will overwrite the input file\n"
-		"          For \"rendertracks\", this might be required\n"
-		"  -p, --profile <out>            Dump profiling information to file <out>\n"
-		"  -s, --samplerate <samplerate>  Specify output samplerate in Hz\n"
-		"          Range: 44100 (default) to 192000\n"
-		"          Possible values: 1, 2, 4, 8\n"
-		"          Default: 2\n\n",
+		"          If -e is specified codepositor-studio exits after importing the file.\n\n",
 		LMMS_VERSION, LMMS_PROJECT_COPYRIGHT );
 }
 
@@ -246,6 +213,15 @@ int noInputFileError()
 int main( int argc, char * * argv )
 {
 	using namespace lmms;
+
+#if defined(CODEPOSITOR_CLI_MODE) && CODEPOSITOR_CLI_MODE
+	NotePlayHandleManager::init();
+	srand(getpid() + time(0));
+	disableDenormals();
+	const int cliRet = CodepositorCli::run(argc, argv);
+	NotePlayHandleManager::free();
+	return cliRet;
+#endif
 
 	bool coreOnly = false;
 	bool fullscreen = true;

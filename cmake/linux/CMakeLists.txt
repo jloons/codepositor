@@ -1,5 +1,5 @@
 install(DIRECTORY icons/ DESTINATION "${DATA_DIR}/icons/hicolor")
-install(FILES lmms.desktop DESTINATION "${DATA_DIR}/applications")
+install(FILES codepositor-studio.desktop DESTINATION "${DATA_DIR}/applications")
 install(FILES lmms.xml DESTINATION "${DATA_DIR}/mime/packages")
 
 # Preserve old CPack behavior

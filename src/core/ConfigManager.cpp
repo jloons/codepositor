@@ -78,6 +78,10 @@ ConfigManager::ConfigManager() :
 	m_sf2Dir = m_workingDir + SF2_PATH;
 	m_gigDir = m_workingDir + GIG_PATH;
 	m_themeDir = defaultThemeDir();
+	if (std::getenv("CODEPOSITOR_DATA_DIR"))
+	{
+		QDir::addSearchPath("data", QString::fromLocal8Bit(std::getenv("CODEPOSITOR_DATA_DIR")));
+	}
 	if (std::getenv("LMMS_DATA_DIR"))
 	{
 		QDir::addSearchPath("data", QString::fromLocal8Bit(std::getenv("LMMS_DATA_DIR")));
@@ -87,6 +91,7 @@ ConfigManager::ConfigManager() :
 #ifdef LMMS_BUILD_WIN32
 	QDir::addSearchPath("data", qApp->applicationDirPath() + "/data/");
 #else
+	QDir::addSearchPath("data", qApp->applicationDirPath().section('/', 0, -2) + "/share/codepositor/");
 	QDir::addSearchPath("data", qApp->applicationDirPath().section('/', 0, -2) + "/share/lmms/");
 #endif
 
@@ -700,48 +705,48 @@ void ConfigManager::saveConfigFile()
 void ConfigManager::initPortableWorkingDir()
 {
 	QString applicationPath = qApp->applicationDirPath();
-	m_workingDir = applicationPath + "/lmms-workspace/";
-	m_lmmsRcFile = applicationPath + "/.lmmsrc.xml";
+	m_workingDir = applicationPath + "/codepositor-workspace/";
+	m_lmmsRcFile = applicationPath + "/.codepositorrc.xml";
 }
 
 void ConfigManager::initInstalledWorkingDir()
 {
-	m_workingDir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) + "/lmms/";
-	m_lmmsRcFile = QDir::home().absolutePath() +"/.lmmsrc.xml";
-	// Detect < 1.2.0 working directory as a courtesy
-	if ( QFileInfo( QDir::home().absolutePath() + "/lmms/projects/" ).exists() )
-		m_workingDir = QDir::home().absolutePath() + "/lmms/";
+	m_workingDir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) + "/codepositor/";
+	m_lmmsRcFile = QDir::home().absolutePath() + "/.codepositorrc.xml";
 }
 
 void ConfigManager::initDevelopmentWorkingDir()
 {
-	// If we're in development (lmms is not installed) let's get the source and
+	// If we're in development (codepositor is not installed) let's get the source and
 	// binary directories by reading the CMake Cache
 	QDir appPath = qApp->applicationDirPath();
 	// If in tests, get parent directory
-	if (appPath.dirName() == "tests") {
+	if (appPath.dirName() == "tests")
+	{
 		appPath.cdUp();
 	}
 	QFile cmakeCache(appPath.absoluteFilePath("CMakeCache.txt"));
-	if (cmakeCache.exists()) {
+	if (cmakeCache.exists())
+	{
 		cmakeCache.open(QFile::ReadOnly);
 		QTextStream stream(&cmakeCache);
 
-		// Find the lines containing something like lmms_SOURCE_DIR:static=<dir>
-		// and lmms_BINARY_DIR:static=<dir>
+		// Find the lines containing something like codepositor_SOURCE_DIR:static=<dir>
+		// and codepositor_BINARY_DIR:static=<dir>
 		int done = 0;
-		while(! stream.atEnd())
+		while (!stream.atEnd())
 		{
 			QString line = stream.readLine();
 
-			if (line.startsWith("lmms_SOURCE_DIR:")) {
+			if (line.startsWith("codepositor_SOURCE_DIR:") || line.startsWith("lmms_SOURCE_DIR:"))
+			{
 				QString srcDir = line.section('=', -1).trimmed();
 				QDir::addSearchPath("data", srcDir + "/data/");
 				done++;
 			}
-			if (line.startsWith("lmms_BINARY_DIR:")) {
-				m_lmmsRcFile = line.section('=', -1).trimmed() +  QDir::separator() +
-							   ".lmmsrc.xml";
+			if (line.startsWith("codepositor_BINARY_DIR:") || line.startsWith("lmms_BINARY_DIR:"))
+			{
+				m_lmmsRcFile = line.section('=', -1).trimmed() + QDir::separator() + ".codepositorrc.xml";
 				done++;
 			}
 			if (done == 2)

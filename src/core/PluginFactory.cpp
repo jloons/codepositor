@@ -79,15 +79,22 @@ void PluginFactory::setupSearchPaths()
 	//           plugins at "C:/Program Files/LMMS/plugins/"
 
 #ifndef LMMS_BUILD_WIN32
-	addRelativeIfExists("../lib/lmms"); // Installed
+	addRelativeIfExists("../lib/codepositor"); // Installed
+	addRelativeIfExists("../lib/lmms");        // Legacy fallback
 #endif
 	addRelativeIfExists("plugins"); // Portable
 #ifdef PLUGIN_DIR // We may also have received a relative directory via a define
 	addRelativeIfExists(PLUGIN_DIR);
 #endif
 	// Or via an environment variable:
-	if (const char* env_path = std::getenv("LMMS_PLUGIN_DIR"))
+	if (const char* env_path = std::getenv("CODEPOSITOR_PLUGIN_DIR"))
+	{
 		QDir::addSearchPath("plugins", env_path);
+	}
+	if (const char* env_path = std::getenv("LMMS_PLUGIN_DIR"))
+	{
+		QDir::addSearchPath("plugins", env_path);
+	}
 
 	QDir::addSearchPath("plugins", ConfigManager::inst()->workingDir() + "plugins");
 }

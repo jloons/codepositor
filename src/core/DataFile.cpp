@@ -69,14 +69,8 @@ const DataFile::ResourcesMap DataFile::ELEMENTS_WITH_RESOURCES = {
 { "audiofileprocessor", {"src"} },
 };
 
-// Vector with all the upgrade methods
+// Vector with all modern upgrade methods (starting at MinSupportedFileVersion = 12, LMMS 1.0+)
 const std::vector<DataFile::UpgradeMethod> DataFile::UPGRADE_METHODS = {
-	&DataFile::upgrade_0_2_1_20070501   ,   &DataFile::upgrade_0_2_1_20070508,
-	&DataFile::upgrade_0_3_0_rc2        ,   &DataFile::upgrade_0_3_0,
-	&DataFile::upgrade_0_4_0_20080104   ,   &DataFile::upgrade_0_4_0_20080118,
-	&DataFile::upgrade_0_4_0_20080129   ,   &DataFile::upgrade_0_4_0_20080409,
-	&DataFile::upgrade_0_4_0_20080607   ,   &DataFile::upgrade_0_4_0_20080622,
-	&DataFile::upgrade_0_4_0_beta1      ,   &DataFile::upgrade_0_4_0_rc2,
 	&DataFile::upgrade_1_0_99           ,   &DataFile::upgrade_1_1_0,
 	&DataFile::upgrade_1_1_91           ,   &DataFile::upgrade_1_2_0_rc3,
 	&DataFile::upgrade_1_3_0            ,   &DataFile::upgrade_noHiddenClipNames,
@@ -90,12 +84,8 @@ const std::vector<DataFile::UpgradeMethod> DataFile::UPGRADE_METHODS = {
 	&DataFile::upgrade_noHiddenAutomationTracks
 };
 
-// Vector of all versions that have upgrade routines.
+// Vector of versions corresponding to the leading entries of UPGRADE_METHODS
 const std::vector<ProjectVersion> DataFile::UPGRADE_VERSIONS = {
-	"0.2.1-20070501"   ,   "0.2.1-20070508"   ,   "0.3.0-rc2",
-	"0.3.0"            ,   "0.4.0-20080104"   ,   "0.4.0-20080118",
-	"0.4.0-20080129"   ,   "0.4.0-20080409"   ,   "0.4.0-20080607",
-	"0.4.0-20080622"   ,   "0.4.0-beta1"      ,   "0.4.0-rc2",
 	"1.0.99-0"         ,   "1.1.0-0"          ,   "1.1.91-0",
 	"1.2.0-rc3"        ,   "1.3.0"
 };
@@ -130,7 +120,7 @@ DataFile::DataFile( Type type ) :
 	m_content(),
 	m_head(),
 	m_type( type ),
-	m_fileVersion( UPGRADE_METHODS.size() )
+	m_fileVersion( MinSupportedFileVersion + UPGRADE_METHODS.size() )
 {
 	appendChild( createProcessingInstruction("xml", "version=\"1.0\""));
 	QDomElement root = createElement( "lmms-project" );
@@ -158,7 +148,7 @@ DataFile::DataFile( const QString & _fileName ) :
 	m_fileName(_fileName),
 	m_content(),
 	m_head(),
-	m_fileVersion( UPGRADE_METHODS.size() )
+	m_fileVersion( MinSupportedFileVersion + UPGRADE_METHODS.size() )
 {
 	QFile inFile( _fileName );
 	if( !inFile.open( QIODevice::ReadOnly ) )
@@ -188,7 +178,7 @@ DataFile::DataFile( const QByteArray & _data ) :
 	m_fileName(""),
 	m_content(),
 	m_head(),
-	m_fileVersion( UPGRADE_METHODS.size() )
+	m_fileVersion( MinSupportedFileVersion + UPGRADE_METHODS.size() )
 {
 	loadData( _data, "<internal data>" );
 }
@@ -661,411 +651,6 @@ void DataFile::mapSrcAttributeInElementsWithResources(const QMap<QString, QStrin
 	}
 }
 
-
-void DataFile::upgrade_0_2_1_20070501()
-{
-	// Upgrade to version 0.2.1-20070501
-	QDomNodeList list = elementsByTagName( "arpandchords" );
-	for( int i = 0; !list.item( i ).isNull(); ++i )
-	{
-		QDomElement el = list.item( i ).toElement();
-		if( el.hasAttribute( "arpdir" ) )
-		{
-			int arpdir = el.attribute( "arpdir" ).toInt();
-			if( arpdir > 0 )
-			{
-				el.setAttribute( "arpdir", arpdir - 1 );
-			}
-			else
-			{
-				el.setAttribute( "arpdisabled", "1" );
-			}
-		}
-	}
-
-	list = elementsByTagName( "sampletrack" );
-	for( int i = 0; !list.item( i ).isNull(); ++i )
-	{
-		QDomElement el = list.item( i ).toElement();
-		if( el.attribute( "vol" ) != "" )
-		{
-			el.setAttribute( "vol", LocaleHelper::toFloat(
-					el.attribute( "vol" ) ) * 100.0f );
-		}
-		else
-		{
-			QDomNode node = el.namedItem(
-						"automation-pattern" );
-			if( !node.isElement() ||
-				!node.namedItem( "vol" ).isElement() )
-			{
-				el.setAttribute( "vol", 100.0f );
-			}
-		}
-	}
-
-	list = elementsByTagName( "ladspacontrols" );
-	for( int i = 0; !list.item( i ).isNull(); ++i )
-	{
-		QDomElement el = list.item( i ).toElement();
-		QDomNode anode = el.namedItem( "automation-pattern" );
-		QDomNode node = anode.firstChild();
-		while( !node.isNull() )
-		{
-			if( node.isElement() )
-			{
-				QString name = node.nodeName();
-				if( name.endsWith( "link" ) )
-				{
-					el.setAttribute( name,
-						node.namedItem( "time" )
-						.toElement()
-						.attribute( "value" ) );
-					QDomNode oldNode = node;
-					node = node.nextSibling();
-					anode.removeChild( oldNode );
-					continue;
-				}
-			}
-			node = node.nextSibling();
-		}
-	}
-
-	QDomNode node = m_head.firstChild();
-	while( !node.isNull() )
-	{
-		if( node.isElement() )
-		{
-			if( node.nodeName() == "bpm" )
-			{
-				int value = node.toElement().attribute(
-						"value" ).toInt();
-				if( value > 0 )
-				{
-					m_head.setAttribute( "bpm",
-								value );
-					QDomNode oldNode = node;
-					node = node.nextSibling();
-					m_head.removeChild( oldNode );
-					continue;
-				}
-			}
-			else if( node.nodeName() == "mastervol" )
-			{
-				int value = node.toElement().attribute(
-						"value" ).toInt();
-				if( value > 0 )
-				{
-					m_head.setAttribute(
-						"mastervol", value );
-					QDomNode oldNode = node;
-					node = node.nextSibling();
-					m_head.removeChild( oldNode );
-					continue;
-				}
-			}
-			else if( node.nodeName() == "masterpitch" )
-			{
-				m_head.setAttribute( "masterpitch",
-					-node.toElement().attribute(
-						"value" ).toInt() );
-				QDomNode oldNode = node;
-				node = node.nextSibling();
-				m_head.removeChild( oldNode );
-				continue;
-			}
-		}
-		node = node.nextSibling();
-	}
-}
-
-
-void DataFile::upgrade_0_2_1_20070508()
-{
-	// Upgrade to version 0.2.1-20070508 from some version greater than or equal to 0.2.1-20070501
-	QDomNodeList list = elementsByTagName( "arpandchords" );
-	for( int i = 0; !list.item( i ).isNull(); ++i )
-	{
-		QDomElement el = list.item( i ).toElement();
-		if( el.hasAttribute( "chorddisabled" ) )
-		{
-			el.setAttribute( "chord-enabled",
-				!el.attribute( "chorddisabled" )
-							.toInt() );
-			el.setAttribute( "arp-enabled",
-				!el.attribute( "arpdisabled" )
-							.toInt() );
-		}
-		else if( !el.hasAttribute( "chord-enabled" ) )
-		{
-			el.setAttribute( "chord-enabled", true );
-			el.setAttribute( "arp-enabled",
-				el.attribute( "arpdir" ).toInt() != 0 );
-		}
-	}
-
-	while( !( list = elementsByTagName( "channeltrack" ) ).isEmpty() )
-	{
-		QDomElement el = list.item( 0 ).toElement();
-		el.setTagName( "instrumenttrack" );
-	}
-
-	list = elementsByTagName( "instrumenttrack" );
-	for( int i = 0; !list.item( i ).isNull(); ++i )
-	{
-		QDomElement el = list.item( i ).toElement();
-		if( el.hasAttribute( "vol" ) )
-		{
-			float value = LocaleHelper::toFloat( el.attribute( "vol" ) );
-			value = roundf( value * 0.585786438f );
-			el.setAttribute( "vol", value );
-		}
-		else
-		{
-			QDomNodeList vol_list = el.namedItem(
-						"automation-pattern" )
-					.namedItem( "vol" ).toElement()
-					.elementsByTagName( "time" );
-			for( int j = 0; !vol_list.item( j ).isNull();
-								++j )
-			{
-				QDomElement timeEl = list.item( j )
-							.toElement();
-				int value = timeEl.attribute( "value" )
-							.toInt();
-				value = (int)roundf( value *
-							0.585786438f );
-				timeEl.setAttribute( "value", value );
-			}
-		}
-	}
-}
-
-
-void DataFile::upgrade_0_3_0_rc2()
-{
-	// Upgrade to version 0.3.0-rc2 from some version greater than or equal to 0.2.1-20070508
-	QDomNodeList list = elementsByTagName( "arpandchords" );
-	for( int i = 0; !list.item( i ).isNull(); ++i )
-	{
-		QDomElement el = list.item( i ).toElement();
-		if( el.attribute( "arpdir" ).toInt() > 0 )
-		{
-			el.setAttribute( "arpdir",
-				el.attribute( "arpdir" ).toInt() - 1 );
-		}
-	}
-}
-
-
-void DataFile::upgrade_0_3_0()
-{
-	// Upgrade to version 0.3.0 (final) from some version greater than or equal to 0.3.0-rc2
-	QDomNodeList list;
-	while( !( list = elementsByTagName(
-				"pluckedstringsynth" ) ).isEmpty() )
-	{
-		QDomElement el = list.item( 0 ).toElement();
-		el.setTagName( "vibedstrings" );
-		el.setAttribute( "active0", 1 );
-	}
-
-	while( !( list = elementsByTagName( "lb303" ) ).isEmpty() )
-	{
-		QDomElement el = list.item( 0 ).toElement();
-		el.setTagName( "lb302" );
-	}
-
-	while( !( list = elementsByTagName( "channelsettings" ) ).
-							isEmpty() )
-	{
-		QDomElement el = list.item( 0 ).toElement();
-		el.setTagName( "instrumenttracksettings" );
-	}
-}
-
-
-void DataFile::upgrade_0_4_0_20080104()
-{
-	// Upgrade to version 0.4.0-20080104 from some version greater than or equal to 0.3.0 (final)
-	QDomNodeList list = elementsByTagName( "fx" );
-	for( int i = 0; !list.item( i ).isNull(); ++i )
-	{
-		QDomElement el = list.item( i ).toElement();
-		if( el.hasAttribute( "fxdisabled" ) &&
-			el.attribute( "fxdisabled" ).toInt() == 0 )
-		{
-			el.setAttribute( "enabled", 1 );
-		}
-	}
-}
-
-
-void DataFile::upgrade_0_4_0_20080118()
-{
-	// Upgrade to version 0.4.0-20080118 from some version greater than or equal to 0.4.0-20080104
-	QDomNodeList list;
-	while( !( list = elementsByTagName( "fx" ) ).isEmpty() )
-	{
-		QDomElement fxchain = list.item( 0 ).toElement();
-		fxchain.setTagName( "fxchain" );
-		QDomNode rack = list.item( 0 ).firstChild();
-		QDomNodeList effects = rack.childNodes();
-		// move items one level up
-		while( effects.count() )
-		{
-			fxchain.appendChild( effects.at( 0 ) );
-		}
-		fxchain.setAttribute( "numofeffects",
-			rack.toElement().attribute( "numofeffects" ) );
-		fxchain.removeChild( rack );
-	}
-}
-
-
-void DataFile::upgrade_0_4_0_20080129()
-{
-	// Upgrade to version 0.4.0-20080129 from some version greater than or equal to 0.4.0-20080118
-	QDomNodeList list;
-	while( !( list =
-		elementsByTagName( "arpandchords" ) ).isEmpty() )
-	{
-		QDomElement aac = list.item( 0 ).toElement();
-		aac.setTagName( "arpeggiator" );
-		QDomNode cloned = aac.cloneNode();
-		cloned.toElement().setTagName( "chordcreator" );
-		aac.parentNode().appendChild( cloned );
-	}
-}
-
-
-void DataFile::upgrade_0_4_0_20080409()
-{
-	// Upgrade to version 0.4.0-20080409 from some version greater than or equal to 0.4.0-20080129
-	QStringList s;
-	s << "note" << "pattern" << "bbtco" << "sampletco" << "time";
-	for( QStringList::iterator it = s.begin(); it < s.end(); ++it )
-	{
-		QDomNodeList list = elementsByTagName( *it );
-		for( int i = 0; !list.item( i ).isNull(); ++i )
-		{
-			QDomElement el = list.item( i ).toElement();
-			el.setAttribute( "pos",
-				el.attribute( "pos" ).toInt()*3 );
-			el.setAttribute( "len",
-				el.attribute( "len" ).toInt()*3 );
-		}
-	}
-	QDomNodeList list = elementsByTagName( "timeline" );
-	for( int i = 0; !list.item( i ).isNull(); ++i )
-	{
-		QDomElement el = list.item( i ).toElement();
-		el.setAttribute( "lp0pos",
-			el.attribute( "lp0pos" ).toInt()*3 );
-		el.setAttribute( "lp1pos",
-			el.attribute( "lp1pos" ).toInt()*3 );
-	}
-}
-
-
-void DataFile::upgrade_0_4_0_20080607()
-{
-	// Upgrade to version 0.4.0-20080607 from some version greater than or equal to 0.3.0-20080409
-	QDomNodeList list;
-	while( !( list = elementsByTagName( "midi" ) ).isEmpty() )
-	{
-		QDomElement el = list.item( 0 ).toElement();
-		el.setTagName( "midiport" );
-	}
-}
-
-
-void DataFile::upgrade_0_4_0_20080622()
-{
-	// Upgrade to version 0.4.0-20080622 from some version greater than or equal to 0.3.0-20080607
-	QDomNodeList list;
-	while( !( list = elementsByTagName(
-				"automation-pattern" ) ).isEmpty() )
-	{
-		QDomElement el = list.item( 0 ).toElement();
-		el.setTagName( "automationpattern" );
-	}
-
-	list = elementsByTagName( "bbtrack" );
-	for( int i = 0; !list.item( i ).isNull(); ++i )
-	{
-		QDomElement el = list.item( i ).toElement();
-		QString s = el.attribute( "name" );
-		s.replace(QRegularExpression("^Beat/Baseline "), "Beat/Bassline");
-		el.setAttribute( "name", s );
-	}
-}
-
-
-void DataFile::upgrade_0_4_0_beta1()
-{
-	// Upgrade to version 0.4.0-beta1 from some version greater than or equal to 0.4.0-20080622
-	// convert binary effect-key-blobs to XML
-	QDomNodeList list;
-	list = elementsByTagName( "effect" );
-	for( int i = 0; !list.item( i ).isNull(); ++i )
-	{
-		QDomElement el = list.item( i ).toElement();
-		QString k = el.attribute( "key" );
-		if( !k.isEmpty() )
-		{
-			const QList<QVariant> l =
-				base64::decode(k, QMetaType::QVariantList).toList();
-			if( !l.isEmpty() )
-			{
-				QString name = l[0].toString();
-				QVariant u = l[1];
-				EffectKey::AttributeMap m;
-				// VST-effect?
-				if (typeId(u) == QMetaType::QString)
-				{
-					m["file"] = u.toString();
-				}
-				// LADSPA-effect?
-				else if (typeId(u) == QMetaType::QStringList)
-				{
-					const QStringList sl = u.toStringList();
-					m["plugin"] = sl.value( 0 );
-					m["file"] = sl.value( 1 );
-				}
-				EffectKey key( nullptr, name, m );
-				el.appendChild( key.saveXML( *this ) );
-			}
-		}
-	}
-}
-
-
-void DataFile::upgrade_0_4_0_rc2()
-{
-	// Upgrade to version 0.4.0-rc2 from some version greater than or equal to 0.4.0-beta1
-	QDomNodeList list = elementsByTagName( "audiofileprocessor" );
-	for( int i = 0; !list.item( i ).isNull(); ++i )
-	{
-		QDomElement el = list.item( i ).toElement();
-		QString s = el.attribute( "src" );
-		s.replace( "drumsynth/misc ", "drumsynth/misc_" );
-		s.replace( "drumsynth/r&b", "drumsynth/r_n_b" );
-		s.replace( "drumsynth/r_b", "drumsynth/r_n_b" );
-		el.setAttribute( "src", s );
-	}
-	list = elementsByTagName( "lb302" );
-	for( int i = 0; !list.item( i ).isNull(); ++i )
-	{
-		QDomElement el = list.item( i ).toElement();
-		int s = el.attribute( "shape" ).toInt();
-		if( s >= 1 )
-		{
-			s--;
-		}
-		el.setAttribute( "shape", QString("%1").arg(s) );
-	}
-}
 
 void DataFile::upgrade_1_0_99()
 {
@@ -2059,17 +1644,20 @@ void DataFile::upgrade_fixBassLoopsTypo()
 
 void DataFile::upgrade()
 {
-	// Runs all necessary upgrade methods
-	std::size_t max = std::min(static_cast<std::size_t>(m_fileVersion), UPGRADE_METHODS.size());
-	std::for_each( UPGRADE_METHODS.begin() + max, UPGRADE_METHODS.end(),
+	// Runs all necessary modern upgrade methods
+	const auto offset = m_fileVersion > MinSupportedFileVersion
+		? static_cast<std::size_t>(m_fileVersion - MinSupportedFileVersion)
+		: std::size_t{0};
+	const std::size_t max = std::min(offset, UPGRADE_METHODS.size());
+	std::for_each(UPGRADE_METHODS.begin() + max, UPGRADE_METHODS.end(),
 		[this](UpgradeMethod um)
 		{
 			(this->*um)();
 		}
 	);
 
-	// Bump the file version (which should be the size of the upgrade methods vector)
-	m_fileVersion = UPGRADE_METHODS.size();
+	// Bump the file version (preserving compatibility with upstream numeric versioning)
+	m_fileVersion = MinSupportedFileVersion + UPGRADE_METHODS.size();
 
 	// update document meta data
 	documentElement().setAttribute( "version", m_fileVersion );
@@ -2175,7 +1763,7 @@ void DataFile::loadData( const QByteArray & _data, const QString & _sourceFile )
 	}
 
 	// Perform upgrade routines
-	if (m_fileVersion < UPGRADE_METHODS.size()) { upgrade(); }
+	if (m_fileVersion < MinSupportedFileVersion + UPGRADE_METHODS.size()) { upgrade(); }
 
 	m_content = root.elementsByTagName(typeName(m_type)).item(0).toElement();
 }
@@ -2205,8 +1793,8 @@ unsigned int DataFile::legacyFileVersion()
 	// Get an iterator pointing at the first upgrade we need to run (or at the end if there is no such upgrade)
 	auto firstRequiredUpgrade = std::upper_bound( UPGRADE_VERSIONS.begin(), UPGRADE_VERSIONS.end(), creator );
 
-	// Convert the iterator to an index, which is our file version (starting at 0)
-	return std::distance( UPGRADE_VERSIONS.begin(), firstRequiredUpgrade );
+	// Convert the iterator to an index, offset by MinSupportedFileVersion
+	return MinSupportedFileVersion + static_cast<unsigned int>(std::distance(UPGRADE_VERSIONS.begin(), firstRequiredUpgrade));
 }
 
 } // namespace lmms

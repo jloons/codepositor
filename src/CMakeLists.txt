@@ -111,14 +111,29 @@ GENERATE_EXPORT_HEADER(lmmsobjs
 	BASE_NAME lmms
 )
 
-ADD_EXECUTABLE(lmms
+ADD_EXECUTABLE(codepositor-studio
 	core/main.cpp
 	"${WINRC}"
 )
-TARGET_INCLUDE_DIRECTORIES(lmms
+TARGET_INCLUDE_DIRECTORIES(codepositor-studio
 	PUBLIC ${CMAKE_CURRENT_BINARY_DIR}
 )
-target_static_libraries(lmms PUBLIC lmmsobjs)
+TARGET_COMPILE_DEFINITIONS(codepositor-studio
+	PRIVATE CODEPOSITOR_CLI_MODE=0
+)
+target_static_libraries(codepositor-studio PUBLIC lmmsobjs)
+
+ADD_EXECUTABLE(codepositor
+	core/main.cpp
+	"${WINRC}"
+)
+TARGET_INCLUDE_DIRECTORIES(codepositor
+	PUBLIC ${CMAKE_CURRENT_BINARY_DIR}
+)
+TARGET_COMPILE_DEFINITIONS(codepositor
+	PRIVATE CODEPOSITOR_CLI_MODE=1
+)
+target_static_libraries(codepositor PUBLIC lmmsobjs)
 
 # Enable updated C++ language standards
 IF(MSVC)
@@ -136,7 +151,7 @@ target_static_definitions(lmmsobjs LMMS_STATIC_DEFINE)
 # Set Visual Studio startup project to lmms
 # https://stackoverflow.com/a/37994396/8166701
 IF(NOT CMAKE_VERSION VERSION_LESS 3.6)
-	SET_PROPERTY(DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT lmms)
+	SET_PROPERTY(DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT codepositor-studio)
 ENDIF()
 
 SET_DIRECTORY_PROPERTIES(PROPERTIES ADDITIONAL_MAKE_CLEAN_FILES "${LMMS_RCC_OUT} lmmsconfig.h")
@@ -186,6 +201,7 @@ SET(LMMS_REQUIRED_LIBS ${LMMS_REQUIRED_LIBS}
 	${FFTW3F_LIBRARIES}
 	SampleRate::samplerate
 	SndFile::sndfile
+	yaml-cpp::yaml-cpp
 	${EXTRA_LIBRARIES}
 )
 
@@ -194,9 +210,12 @@ target_link_libraries(lmmsobjs
 )
 target_static_libraries(lmmsobjs ringbuffer)
 
-set_target_properties(lmms PROPERTIES
+set_target_properties(codepositor-studio PROPERTIES
 	ENABLE_EXPORTS ON
 	WIN32_EXECUTABLE $<NOT:$<CONFIG:DEBUG>>
+)
+set_target_properties(codepositor PROPERTIES
+	ENABLE_EXPORTS ON
 )
 
 set_target_properties(lmmsobjs PROPERTIES AUTOUIC_SEARCH_PATHS "gui/modals")
@@ -207,9 +226,9 @@ IF(NOT WIN32 AND NOT LMMS_BUILD_APPLE)
 	ELSE(CMAKE_INSTALL_MANDIR)
 		SET(INSTALL_MANDIR share/man)
 	ENDIF(CMAKE_INSTALL_MANDIR)
-	INSTALL(FILES "${CMAKE_SOURCE_DIR}/doc/lmms.1"
+	INSTALL(FILES "${CMAKE_SOURCE_DIR}/doc/codepositor.1"
 			DESTINATION "${INSTALL_MANDIR}/man1/"
 			PERMISSIONS OWNER_READ GROUP_READ WORLD_READ)
 ENDIF()
 
-INSTALL(TARGETS lmms RUNTIME DESTINATION "${BIN_DIR}")
+INSTALL(TARGETS codepositor codepositor-studio RUNTIME DESTINATION "${BIN_DIR}")
