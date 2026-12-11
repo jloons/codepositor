@@ -1,0 +1,134 @@
+/*
+ * AudioAnalyzerTest.cpp - Unit tests for ProceduralSynth, AudioAnalyzer & AssetIndex
+ *
+ * Copyright (c) 2026 Codepositor Contributors
+ *
+ * This file is part of Codepositor - https://github.com/jloons/codepositor
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public
+ * License as published by the Free Software Foundation; either
+ * version 2 of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public
+ * License along with this program (see COPYING); if not, write to the
+ * Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
+ * Boston, MA 02110-1301 USA.
+ *
+ */
+
+#include "AssetIndex.h"
+#include "AudioAnalyzer.h"
+#include "ProceduralSynth.h"
+#include "ProjectYamlFormat.h"
+
+#include <QDir>
+#include <QTemporaryDir>
+#include <QtTest>
+
+class AudioAnalyzerTest : public QObject
+{
+	Q_OBJECT
+private slots:
+	void proceduralSynthAndPitchAnalysis()
+	{
+		using namespace lmms;
+
+		QTemporaryDir tmp;
+		QVERIFY(tmp.isValid());
+		const QString wavPath = tmp.filePath("sine_a4.wav");
+
+		ProceduralSynthOptions opts;
+		opts.expression = QStringLiteral("sin(tau*440*t)*0.5");
+		opts.durationSec = 0.5;
+		opts.sampleRate = 44100;
+		opts.normalize = false;
+
+		const ProceduralSynthResult sres = ProceduralSynth::renderToWav(opts, wavPath);
+		QVERIFY2(sres.ok, qPrintable(sres.error));
+		QCOMPARE(sres.framesRendered, 22050);
+
+		const AudioAnalysisReport rep = AudioAnalyzer::analyzeFile(wavPath);
+		QVERIFY2(rep.ok, qPrintable(rep.error));
+		QVERIFY(!rep.isSilent);
+		QCOMPARE(rep.clippingSamples, 0);
+		QVERIFY(rep.f0Hz > 430.0f && rep.f0Hz < 450.0f);
+		QCOMPARE(rep.detectedNote, QStringLiteral("A4"));
+		QVERIFY(rep.harmonicity > 0.8f);
+		QVERIFY(rep.stereoWidth < 0.05f);
+	}
+
+	void stereoWidthAndCompareDiff()
+	{
+		using namespace lmms;
+
+		QTemporaryDir tmp;
+		QVERIFY(tmp.isValid());
+		const QString darkMono = tmp.filePath("dark_mono.wav");
+		const QString brightWide = tmp.filePath("bright_wide.wav");
+
+		ProceduralSynthOptions optA;
+		optA.expression = QStringLiteral("sin(tau*110*t)*0.6");
+		optA.durationSec = 0.5;
+		optA.normalize = false;
+		QVERIFY(ProceduralSynth::renderToWav(optA, darkMono).ok);
+
+		ProceduralSynthOptions optB;
+		optB.expression = QStringLiteral("saww(440*t)*0.5");
+		optB.rightExpression = QStringLiteral("saww(443*t + 0.25)*0.5");
+		optB.durationSec = 0.5;
+		optB.normalize = false;
+		QVERIFY(ProceduralSynth::renderToWav(optB, brightWide).ok);
+
+		const AudioComparisonReport cmp = AudioAnalyzer::compareFiles(darkMono, brightWide);
+		QVERIFY2(cmp.ok, qPrintable(cmp.error));
+		QVERIFY(cmp.brightnessDiffHz < -500.0f); // reference is significantly brighter
+		QVERIFY(cmp.stereoWidthDiff < -0.1f);    // reference is wider in stereo
+		QVERIFY(!cmp.hints.isEmpty());
+	}
+
+	void timeWindowSlicingAndAssetMatch()
+	{
+		using namespace lmms;
+
+		QTemporaryDir tmp;
+		QVERIFY(tmp.isValid());
+		const QString projDir = tmp.filePath("match-proj");
+		QVERIFY(ProjectYamlFormat::scaffoldProject(projDir));
+
+		// Synthesize two distinct project-local samples: a low sub kick and a bright hi-hat
+		ProceduralSynthOptions kickOpt;
+		kickOpt.expression = QStringLiteral("sin(tau*(120*exp(-18*t)+50)*t)*env(0.002,0.2)");
+		kickOpt.durationSec = 0.4;
+		QVERIFY(ProceduralSynth::renderToWav(kickOpt, QDir(projDir).filePath("samples/sub_kick.wav")).ok);
+
+		ProceduralSynthOptions hatOpt;
+		hatOpt.expression = QStringLiteral("noise()*env(0.001,0.05)");
+		hatOpt.durationSec = 0.25;
+		QVERIFY(ProceduralSynth::renderToWav(hatOpt, QDir(projDir).filePath("samples/bright_hat.wav")).ok);
+
+		// Reference clip: first 0.4s is sub kick, next 0.4s is noisy hat
+		const QString refPath = tmp.filePath("ref_slice.wav");
+		ProceduralSynthOptions refOpt;
+		refOpt.expression = QStringLiteral("t < 0.4 ? sin(tau*(115*exp(-18*t)+50)*t)*env(0.002,0.2) : noise()*0.5");
+		refOpt.durationSec = 0.8;
+		QVERIFY(ProceduralSynth::renderToWav(refOpt, refPath).ok);
+
+		// Match only the first 0.0s..0.35s slice -> should rank sub_kick.wav first!
+		QString err;
+		const auto matches = AssetIndex::matchAssets(
+			refPath, QStringLiteral("sample"), QString(), 5, 0.0, 0.35, projDir, &err);
+		QVERIFY2(err.isEmpty(), qPrintable(err));
+		QVERIFY(!matches.empty());
+		QCOMPARE(matches[0].asset.name, QStringLiteral("sub_kick.wav"));
+		QCOMPARE(matches[0].asset.scope, QStringLiteral("project"));
+	}
+};
+
+QTEST_GUILESS_MAIN(AudioAnalyzerTest)
+#include "AudioAnalyzerTest.moc"
