@@ -17,6 +17,7 @@ mingw-w64-clang-aarch64-lv2
 mingw-w64-clang-aarch64-qt6-base
 mingw-w64-clang-aarch64-qt6-svg
 mingw-w64-clang-aarch64-stk
+mingw-w64-clang-aarch64-yaml-cpp
 mingw-w64-clang-x86_64-nsis
 mingw-w64-clang-x86_64-ccache
 msys2-runtime

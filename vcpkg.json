@@ -1,6 +1,6 @@
 {
 	"$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
-	"name": "lmms",
+	"name": "codepositor",
 	"dependencies": [
 		{
 			"name": "fftw3",
@@ -63,6 +63,10 @@
 		},
 		{
 			"name": "sdl2",
+			"default-features": false
+		},
+		{
+			"name": "yaml-cpp",
 			"default-features": false
 		},
 		{

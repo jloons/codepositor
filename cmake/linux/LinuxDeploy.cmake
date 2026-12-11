@@ -18,7 +18,7 @@ set(APP "${CPACK_TEMPORARY_INSTALL_DIRECTORY}/${LMMS}.AppDir")
 set(APPIMAGE_FILE "${CPACK_BINARY_DIR}/${CPACK_PACKAGE_FILE_NAME}.AppImage")
 set(APPIMAGE_BEFORE_RENAME "${CPACK_BINARY_DIR}/${LMMS}-${ARCH}.AppImage")
 
-set(DESKTOP_FILE "${APP}/usr/share/applications/${lmms}.desktop")
+set(DESKTOP_FILE "${APP}/usr/share/applications/${lmms}-studio.desktop")
 
 # Determine which packaging tool to use
 if(NOT CPACK_TOOL)
@@ -96,7 +96,7 @@ list(APPEND DEPLOY_DEPS
 
 # If usr/bin/lmms is hard-linked to libjack, copy it to a new location
 # See https://github.com/LMMS/lmms/issues/7689
-copy_dependency("${APP}/usr/bin/lmms" "libjack.so" "${APP}/usr/lib/jack" JACK_LIB_RELOC)
+copy_dependency("${APP}/usr/bin/${lmms}-studio" "libjack.so" "${APP}/usr/lib/jack" JACK_LIB_RELOC)
 if(JACK_LIB_RELOC)
 	list(APPEND DEPLOY_DEPS --deploy-deps-only "${JACK_LIB_RELOC}")
 endif()

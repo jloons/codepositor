@@ -52,7 +52,12 @@ file(RENAME "${CPACK_TEMPORARY_INSTALL_DIRECTORY}/bin" "${APP}/Contents/bin")
 
 # Move binaries into Contents/MacOS
 file(RENAME "${APP}/Contents/bin/${lmms}" "${APP}/Contents/MacOS/${lmms}")
-file(RENAME "${APP}/Contents/lib/${lmms}/RemoteZynAddSubFx" "${APP}/Contents/MacOS/RemoteZynAddSubFx")
+if(EXISTS "${APP}/Contents/bin/${lmms}-studio")
+	file(RENAME "${APP}/Contents/bin/${lmms}-studio" "${APP}/Contents/MacOS/${lmms}-studio")
+endif()
+if(EXISTS "${APP}/Contents/lib/${lmms}/RemoteZynAddSubFx")
+	file(RENAME "${APP}/Contents/lib/${lmms}/RemoteZynAddSubFx" "${APP}/Contents/MacOS/RemoteZynAddSubFx")
+endif()
 file(REMOVE_RECURSE "${APP}/Contents/bin")
 file(REMOVE_RECURSE "${APP}/Contents/share/man1")
 file(REMOVE_RECURSE "${APP}/Contents/include")
