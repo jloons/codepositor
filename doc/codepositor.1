@@ -1,0 +1,82 @@
+.TH CODEPOSITOR 1 "December 2026" "Codepositor" "User Commands"
+.SH NAME
+codepositor \- code-first music production CLI and project compiler
+.SH SYNOPSIS
+.B codepositor
+.I command
+.RI [ options ...]
+.br
+.B codepositor-studio
+.RI [ options ...]
+.RI [ project-dir | project.yaml ]
+.SH DESCRIPTION
+.B Codepositor
+is a code-first, AI-native Digital Audio Workstation forked from LMMS. Projects are stored as modular YAML
+directory trees rooted at
+.IR project.yaml .
+The
+.B codepositor
+binary provides headless project scaffolding, granular validation, asset indexing and search, music theory
+queries, procedural synthesis, audio rendering, and acoustic analysis/comparison. Use
+.B codepositor-studio
+(or
+.BR "codepositor open" )
+for the Qt desktop interface with granular bidirectional live sync.
+.SH COMMANDS
+.TP
+.BR init " <dir> [--name <name>]"
+Scaffold a new YAML project directory including \fIproject.yaml\fR, starter track, \fI.gitignore\fR, and \fISKILL.md\fR.
+.TP
+.BR open " [dir]"
+Launch \fBcodepositor-studio\fR on a project directory.
+.TP
+.BR import " <file.mmp|mmpz> <dir>"
+Import a modern LMMS (1.2+) project into Codepositor YAML format.
+.TP
+.BR import-midi " <file.mid> --track <slug>"
+Import a Standard MIDI File into a YAML clip.
+.TP
+.BR validate " [dir] [--file <path>]"
+Run 2-stage granular YAML compilation and cross-file link checks.
+.TP
+.BR inspect " [dir]"
+Print a compact YAML overview of the project.
+.TP
+.BR index " [--rebuild]"
+Build or refresh incremental acoustic asset indexes.
+.TP
+.BR search-assets " [filters...]"
+Search the merged 3-tier asset index (project > user > factory).
+.TP
+.BR list-instruments ", " list-effects ", " list-samples ", " describe-plugin " <name>"
+Introspect installed instruments, audio effects, parameters, and samples.
+.TP
+.BR theory " <scale|chord> <expr>"
+Compute exact scale or chord notes.
+.TP
+.BR preset " <save|install> ..."
+Create or globally install reusable \fI*.preset.yaml\fR assets.
+.TP
+.BR synth " <expr> -o <out.wav>"
+Render mathematical/floatbeat/bytebeat expressions directly to WAV.
+.TP
+.BR render " [dir] -o <out> [--bars START-END] [--tracks a,b] [--stems]"
+Export full audio (WAV, FLAC, OGG, MP3), stems, or partial bar slices.
+.TP
+.BR analyze ", " analyze-ref ", " match-assets ", " compare
+Analyze audio loudness/EQ/stereo/reverb, extract stem events, match timbres, or diff candidate vs reference audio.
+.SH OPTIONS
+.TP
+.BR --format " <yaml|json>"
+Select output format (default: yaml).
+.TP
+.B --json
+Shorthand for \fB--format json\fR.
+.TP
+.BR -h ", " --help
+Show usage information and exit.
+.TP
+.BR -v ", " --version
+Show version information and exit.
+.SH SEE ALSO
+https://github.com/jloons/codepositor

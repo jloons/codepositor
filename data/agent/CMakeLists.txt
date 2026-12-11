@@ -1,0 +1,1 @@
+install(FILES SKILL.md DESTINATION "${LMMS_DATA_DIR}/agent/")

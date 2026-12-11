@@ -1,0 +1,163 @@
+---
+name: release-0install
+
+'on':
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  build-portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config g++ \
+            qtbase5-dev qtbase5-dev-tools libqt5svg5-dev \
+            libyaml-cpp-dev libfftw3-dev libsndfile1-dev libsamplerate0-dev \
+            libmp3lame-dev libogg-dev libvorbis-dev libasound2-dev \
+            libpulse-dev libsdl2-dev liblilv-dev lv2-dev ladspa-sdk
+
+      - name: Determine release version
+        id: ver
+        run: |
+          RAW="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            RAW="0.1.0-dev"
+          fi
+          echo "version=${RAW}" >> "${GITHUB_OUTPUT}"
+
+      - name: Configure and build Codepositor
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DWANT_VST=OFF -DWANT_CARLA=OFF -DWANT_GIG=OFF -DWANT_STK=OFF
+          cmake --build build -j"$(nproc)"
+          QT_QPA_PLATFORM=offscreen ctest --test-dir build/tests --output-on-failure
+
+      - name: Package portable 0install tarball
+        run: |
+          chmod +x cmake/linux/package-portable.sh
+          ./cmake/linux/package-portable.sh build dist "${{ steps.ver.outputs.version }}" "${{ matrix.arch }}"
+
+      - name: Upload portable archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: codepositor-${{ matrix.arch }}
+          path: dist/codepositor-*.tar.xz
+
+  publish-0install:
+    needs: build-portable
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download built archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-all
+          merge-multiple: true
+
+      - name: Install 0install and GPG tools
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends 0install-core gnupg
+
+      - name: Determine version and upload GitHub Release
+        id: rel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            VER="0.1.0-dev"
+          fi
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+          echo "date=$(date -u +%Y-%m-%d)" >> "${GITHUB_OUTPUT}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            gh release create "v${VER}" dist-all/*.tar.xz \
+              --title "Codepositor v${VER}" \
+              --generate-notes || gh release upload "v${VER}" dist-all/*.tar.xz --clobber
+          fi
+
+      - name: Generate and sign 0install XML feed
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+        run: |
+          mkdir -p site
+          VER="${{ steps.rel.outputs.version }}"
+          REL_DATE="${{ steps.rel.outputs.date }}"
+
+          calc_digest() {
+            local archive="$1"
+            local extract_dir="$2"
+            local tmpdir
+            tmpdir="$(mktemp -d)"
+            tar -C "${tmpdir}" -xJf "${archive}"
+            0install digest --algorithm=sha256new "${tmpdir}/${extract_dir}" | sed 's/^sha256new=//'
+            rm -rf "${tmpdir}"
+          }
+
+          ARCH_X86="dist-all/codepositor-${VER}-linux-x86_64.tar.xz"
+          ARCH_ARM="dist-all/codepositor-${VER}-linux-arm64.tar.xz"
+          SIZE_X86="$(stat -c%s "${ARCH_X86}")"
+          SIZE_ARM="$(stat -c%s "${ARCH_ARM}")"
+          DIG_X86="$(calc_digest "${ARCH_X86}" "codepositor-${VER}-linux-x86_64")"
+          DIG_ARM="$(calc_digest "${ARCH_ARM}" "codepositor-${VER}-linux-arm64")"
+
+          sed \
+            -e "s/{VERSION}/${VER}/g" \
+            -e "s/{RELEASE_DATE}/${REL_DATE}/g" \
+            -e "s/{SIZE_X86_64}/${SIZE_X86}/g" \
+            -e "s/{SIZE_ARM64}/${SIZE_ARM}/g" \
+            -e "s/{DIGEST_X86_64}/${DIG_X86}/g" \
+            -e "s/{DIGEST_ARM64}/${DIG_ARM}/g" \
+            cmake/0install/codepositor.xml.template > site/codepositor.xml
+
+          if [[ -n "${GPG_PRIVATE_KEY}" && -n "${GPG_KEY_ID}" ]]; then
+            echo "${GPG_PRIVATE_KEY}" | gpg --batch --import
+            gpg --armor --export "${GPG_KEY_ID}" > "site/${GPG_KEY_ID}.gpg"
+            SIG_B64="$(gpg --batch --yes --detach-sign --default-key "${GPG_KEY_ID}" \
+              --output - site/codepositor.xml | base64 -w 76)"
+            {
+              echo "<!-- Base64 Signature"
+              echo "${SIG_B64}"
+              echo "-->"
+            } >> site/codepositor.xml
+          fi
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy 0install feed to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,56 @@
+# bash completion for codepositor                                -*- shell-script -*-
+
+_codepositor()
+{
+	local cur prev words cword
+	cur="${COMP_WORDS[COMP_CWORD]}"
+	prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+	local commands="init open import import-midi validate inspect index search-assets \
+		list-instruments list-effects list-samples describe-plugin theory preset synth \
+		render analyze analyze-ref match-assets compare help version"
+
+	if [[ "${COMP_CWORD}" -eq 1 ]]; then
+		# shellcheck disable=SC2207
+		COMPREPLY=( $(compgen -W "${commands} --help --version" -- "${cur}") )
+		return 0
+	fi
+
+	case "${prev}" in
+		--format|-f)
+			# shellcheck disable=SC2207
+			COMPREPLY=( $(compgen -W "yaml json wav flac ogg mp3" -- "${cur}") )
+			return 0
+			;;
+		--role)
+			# shellcheck disable=SC2207
+			COMPREPLY=( $(compgen -W "auto melody bass drums chords" -- "${cur}") )
+			return 0
+			;;
+		--kind)
+			# shellcheck disable=SC2207
+			COMPREPLY=( $(compgen -W "sample preset" -- "${cur}") )
+			return 0
+			;;
+		--scope)
+			# shellcheck disable=SC2207
+			COMPREPLY=( $(compgen -W "project user factory" -- "${cur}") )
+			return 0
+			;;
+		theory)
+			# shellcheck disable=SC2207
+			COMPREPLY=( $(compgen -W "scale chord" -- "${cur}") )
+			return 0
+			;;
+		preset)
+			# shellcheck disable=SC2207
+			COMPREPLY=( $(compgen -W "save install" -- "${cur}") )
+			return 0
+			;;
+	esac
+
+	# shellcheck disable=SC2207
+	COMPREPLY=( $(compgen -f -- "${cur}") )
+}
+
+complete -F _codepositor codepositor

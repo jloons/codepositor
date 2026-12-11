@@ -1,0 +1,45 @@
+<?xml version="1.0" ?>
+<interface xmlns="http://zero-install.sourceforge.net/2004/injector/interface"
+           uri="https://jloons.github.io/codepositor/codepositor.xml">
+  <name>Codepositor</name>
+  <summary>Code-first, AI-native Digital Audio Workstation</summary>
+  <description>
+    Codepositor is a code-first Digital Audio Workstation forked from LMMS.
+    Projects live as modular YAML directory trees with granular bidirectional live sync,
+    a headless CLI (codepositor) for validation, acoustic asset indexing, theory, procedural
+    synthesis, rendering, and audio analysis, and a Qt desktop interface (codepositor-studio).
+  </description>
+  <homepage>https://github.com/jloons/codepositor</homepage>
+  <category>AudioVideo</category>
+  <category>Audio</category>
+  <needs-terminal/>
+
+  <group license="GPL v2 (GNU General Public License)">
+    <command name="run" path="bin/codepositor"/>
+    <command name="studio" path="bin/codepositor-studio"/>
+
+    <implementation arch="Linux-x86_64"
+                    id="sha256new_{DIGEST_X86_64}"
+                    released="{RELEASE_DATE}"
+                    stability="stable"
+                    version="{VERSION}">
+      <manifest-digest sha256new="{DIGEST_X86_64}"/>
+      <archive extract="codepositor-{VERSION}-linux-x86_64"
+               href="https://github.com/jloons/codepositor/releases/download/v{VERSION}/codepositor-{VERSION}-linux-x86_64.tar.xz"
+               size="{SIZE_X86_64}"
+               type="application/x-xz-compressed-tar"/>
+    </implementation>
+
+    <implementation arch="Linux-aarch64"
+                    id="sha256new_{DIGEST_ARM64}"
+                    released="{RELEASE_DATE}"
+                    stability="stable"
+                    version="{VERSION}">
+      <manifest-digest sha256new="{DIGEST_ARM64}"/>
+      <archive extract="codepositor-{VERSION}-linux-arm64"
+               href="https://github.com/jloons/codepositor/releases/download/v{VERSION}/codepositor-{VERSION}-linux-arm64.tar.xz"
+               size="{SIZE_ARM64}"
+               type="application/x-xz-compressed-tar"/>
+    </implementation>
+  </group>
+</interface>
