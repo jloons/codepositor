@@ -1,6 +1,8 @@
 set(LMMS_SRCS
 	${LMMS_SRCS}
 
+	core/AssetIndex.cpp
+	core/AudioAnalyzer.cpp
 	core/AudioBuffer.cpp
 	core/AudioBusHandle.cpp
 	core/AudioEngine.cpp
@@ -14,6 +16,7 @@ set(LMMS_SRCS
 	core/base64.cpp
 	core/BufferManager.cpp
 	core/Clipboard.cpp
+	core/CodepositorCli.cpp
 	core/ComboBoxModel.cpp
 	core/ConfigManager.cpp
 	core/Controller.cpp
@@ -48,6 +51,7 @@ set(LMMS_SRCS
 	core/MixerChannelLcdModel.cpp
 	core/Model.cpp
 	core/ModelVisitor.cpp
+	core/MusicalNotation.cpp
 	core/Note.cpp
 	core/NotePlayHandle.cpp
 	core/Oscillator.cpp
@@ -62,9 +66,12 @@ set(LMMS_SRCS
 	core/PluginIssue.cpp
 	core/PluginFactory.cpp
 	core/PresetPreviewPlayHandle.cpp
+	core/ProceduralSynth.cpp
 	core/ProjectJournal.cpp
 	core/ProjectRenderer.cpp
+	core/ProjectSyncManager.cpp
 	core/ProjectVersion.cpp
+	core/ProjectYamlFormat.cpp
 	core/RemotePlugin.cpp
 	core/RenderManager.cpp
 	core/RingBuffer.cpp

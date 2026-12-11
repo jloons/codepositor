@@ -27,6 +27,7 @@
 #include <QCoreApplication>
 #include <QDebug>
 #include <QFile>
+#include <QFileInfo>
 #include <QMessageBox>
 
 #include <algorithm>
@@ -52,6 +53,8 @@
 #include "PianoRoll.h"
 #include "ProjectJournal.h"
 #include "ProjectNotes.h"
+#include "ProjectSyncManager.h"
+#include "ProjectYamlFormat.h"
 #include "Scale.h"
 #include "SongEditor.h"
 #include "PeakController.h"
@@ -133,6 +136,8 @@ Song::Song() :
 
 	// Inform VST plugins if the user moved the play head
 	connect(this, &Song::playbackPositionJumped, this, [this](){ m_vstSyncController.setPlaybackJumped(true); }, Qt::DirectConnection);
+
+	m_syncManager = std::make_unique<ProjectSyncManager>(this);
 }
 
 
@@ -459,10 +464,17 @@ void Song::processMetronome(size_t bufferOffset)
 
 void Song::setModified(bool value)
 {
-	if( !m_loadingProject && m_modified != value)
+	if (!m_loadingProject)
 	{
-		m_modified = value;
-		emit modified();
+		if (m_modified != value)
+		{
+			m_modified = value;
+			emit modified();
+		}
+		if (value && !m_savingProject && m_syncManager)
+		{
+			m_syncManager->notifyLocalEdit();
+		}
 	}
 }
 
@@ -955,6 +967,7 @@ void Song::createNewProject()
 	}
 
 	m_loadingProject = true;
+	if (m_syncManager) { m_syncManager->stopWatching(); }
 
 	clearProject();
 
@@ -1021,9 +1034,40 @@ void Song::loadProject( const QString & fileName )
 	Engine::projectJournal()->setJournalling( false );
 
 	m_oldFileName = m_fileName;
-	setProjectFileName(fileName);
+	const bool isYamlProject = ProjectYamlFormat::isProjectPath(fileName);
+	const QString canonicalPath = isYamlProject ? ProjectYamlFormat::resolveProjectRoot(fileName) : fileName;
+	setProjectFileName(canonicalPath);
 
-	DataFile dataFile( m_fileName );
+	if (m_syncManager) { m_syncManager->stopWatching(); }
+
+	std::unique_ptr<DataFile> yamlDataFile;
+	std::vector<YamlDiagnostic> yamlDiags;
+	if (isYamlProject)
+	{
+		yamlDataFile = ProjectYamlFormat::loadAsDataFile(canonicalPath, &yamlDiags, true);
+		if (!yamlDataFile)
+		{
+			if (getGUI() != nullptr)
+			{
+				QString msg = tr("Failed to compile Codepositor YAML project:");
+				for (const auto& d : yamlDiags)
+				{
+					msg += QStringLiteral("\n%1:%2: %3").arg(d.file).arg(d.line).arg(d.message);
+				}
+				QMessageBox::critical(nullptr, tr("YAML Project Error"), msg);
+			}
+			else
+			{
+				QTextStream err(stderr);
+				for (const auto& d : yamlDiags)
+				{
+					err << d.file << ":" << d.line << ": " << d.message << "\n";
+				}
+			}
+		}
+	}
+
+	DataFile dataFile = yamlDataFile ? *yamlDataFile : DataFile(m_fileName);
 
 	bool cantLoadProject = false;
 	// if file could not be opened, head-node is null and we create
@@ -1212,6 +1256,11 @@ void Song::loadProject( const QString & fileName )
 	updateLength();
 	setModified(false);
 	m_loadOnLaunch = false;
+
+	if (isYamlProject && m_syncManager && getGUI() != nullptr)
+	{
+		m_syncManager->startWatching(canonicalPath);
+	}
 }
 
 
@@ -1254,7 +1303,17 @@ bool Song::saveProjectFile(const QString & filename, bool withResources)
 
 	m_savingProject = false;
 
-	bool writeStatus = dataFile.writeFile(filename, withResources);
+	bool writeStatus = false;
+	if (ProjectYamlFormat::isProjectPath(filename) || QFileInfo(filename).isDir()
+		|| filename.endsWith(QStringLiteral("/project.yaml")) || filename == QStringLiteral("project.yaml"))
+	{
+		const QString projRoot = ProjectYamlFormat::resolveProjectRoot(filename);
+		writeStatus = ProjectYamlFormat::writeProjectFromDataFile(dataFile, projRoot, nullptr, true);
+	}
+	else
+	{
+		writeStatus = dataFile.writeFile(filename, withResources);
+	}
 
 	// revert to a randomized global seed for Qt
 #if QT_VERSION < QT_VERSION_CHECK(6, 6, 0)
@@ -1281,7 +1340,11 @@ bool Song::guiSaveProject()
 bool Song::guiSaveProjectAs(const QString & filename)
 {
 	DataFile dataFile(DataFile::Type::SongProject);
-	QString fileNameWithExtension = dataFile.nameWithExtension(filename);
+	const bool isYamlTarget = ProjectYamlFormat::isProjectPath(filename) || QFileInfo(filename).isDir()
+		|| filename.endsWith(QStringLiteral("/project.yaml")) || filename == QStringLiteral("project.yaml");
+	QString fileNameWithExtension = isYamlTarget
+		? ProjectYamlFormat::resolveProjectRoot(filename)
+		: dataFile.nameWithExtension(filename);
 
 	bool withResources = m_saveOptions.saveAsProjectBundle.value();
 
@@ -1296,6 +1359,10 @@ bool Song::guiSaveProjectAs(const QString & filename)
 	{
 		setModified(false);
 		setProjectFileName(fileNameWithExtension);
+		if (isYamlTarget && m_syncManager && gui::getGUI() != nullptr && !m_syncManager->isWatching())
+		{
+			m_syncManager->startWatching(fileNameWithExtension);
+		}
 	}
 
 	return saveResult;

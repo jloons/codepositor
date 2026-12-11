@@ -48,6 +48,7 @@ namespace lmms
 class AutomationTrack;
 class Keymap;
 class MidiClip;
+class ProjectSyncManager;
 class Scale;
 
 namespace gui
@@ -248,6 +249,7 @@ public:
 
 	// file management
 	void createNewProject();
+	ProjectSyncManager* syncManager() const { return m_syncManager.get(); }
 	void createNewProjectFromTemplate( const QString & templ );
 	void loadProject( const QString & filename );
 	bool guiSaveProject();
@@ -462,6 +464,7 @@ private:
 	AutomatedValueMap m_oldAutomatedValues;
 
 	Metronome m_metronome;
+	std::unique_ptr<ProjectSyncManager> m_syncManager;
 
 	friend class Engine;
 	friend class gui::SongEditor;

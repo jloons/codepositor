@@ -58,9 +58,13 @@
 #include "PluginBrowser.h"
 #include "PluginFactory.h"
 #include "PluginView.h"
+#include <QStatusBar>
+
 #include "ProjectJournal.h"
 #include "ProjectNotes.h"
 #include "ProjectRenderer.h"
+#include "ProjectSyncManager.h"
+#include "ProjectYamlFormat.h"
 #include "RecentProjectsMenu.h"
 #include "RemotePluginBase.h"
 #include "SetupDialog.h"
@@ -467,6 +471,50 @@ void MainWindow::finalize()
 	m_toolBarLayout->addWidget( project_notes_window, 1, 7 );
 	m_toolBarLayout->setColumnStretch( 100, 1 );
 
+	// Wire granular YAML live-sync diagnostics and conflict handling
+	if (auto* sync = Engine::getSong()->syncManager())
+	{
+		connect(sync, &ProjectSyncManager::diagnosticsChanged, this,
+			[this](const std::vector<YamlDiagnostic>& diags)
+			{
+				if (diags.empty())
+				{
+					if (statusBar()) { statusBar()->clearMessage(); }
+					return;
+				}
+				const auto& first = diags.front();
+				const QString msg = QStringLiteral("YAML %1: %2:%3 - %4")
+					.arg(first.severity == YamlDiagnostic::Severity::Error ? tr("error") : tr("warning"))
+					.arg(QFileInfo(first.file).fileName())
+					.arg(first.line)
+					.arg(first.message);
+				if (statusBar()) { statusBar()->showMessage(msg, 8000); }
+			});
+
+		connect(sync, &ProjectSyncManager::externalSyncApplied, this,
+			[this](const QStringList& updated)
+			{
+				if (statusBar())
+				{
+					statusBar()->showMessage(
+						tr("Synced %1 external change(s) from disk").arg(updated.size()), 3000);
+				}
+			});
+
+		connect(sync, &ProjectSyncManager::conflictDetected, this,
+			[this, sync](const QStringList& files)
+			{
+				const auto reply = QMessageBox::question(this,
+					tr("External Project Changes Detected"),
+					tr("External changes were detected in %1 while local GUI edits are pending.\n"
+						"Reload from disk? (Choose No to keep local GUI state and overwrite disk.)")
+						.arg(files.join(QStringLiteral(", "))),
+					QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+				if (reply == QMessageBox::Yes) { sync->reconcileFromDisk(files); }
+				else { sync->keepLocalAndWrite(); }
+			});
+	}
+
 	// setup-dialog opened before?
 	if( !ConfigManager::inst()->value( "app", "configured" ).toInt() )
 	{
@@ -747,7 +795,7 @@ void MainWindow::openProject()
 {
 	if( mayChangeProject(false) )
 	{
-		FileDialog ofd( this, tr( "Open Project" ), "", tr( "LMMS (*.mmp *.mmpz)" ) );
+		FileDialog ofd( this, tr( "Open Project" ), "", tr( "Codepositor / LMMS Projects (project.yaml *.mmp *.mmpz)" ) );
 
 		ofd.setDirectory( ConfigManager::inst()->userProjectsDir() );
 		ofd.setFileMode( FileDialog::ExistingFiles );
@@ -791,6 +839,7 @@ bool MainWindow::saveProjectAs()
 {
 	auto optionsWidget = new SaveOptionsWidget(Engine::getSong()->getSaveOptions());
 	VersionedSaveDialog sfd( this, optionsWidget, tr( "Save Project" ), "",
+			tr( "Codepositor Project" ) + " (project.yaml);;" +
 			tr( "LMMS Project" ) + " (*.mmpz *.mmp);;" +
 				tr( "LMMS Project Template" ) + " (*.mpt)" );
 	QString f = Engine::getSong()->projectFileName();
