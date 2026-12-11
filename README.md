@@ -44,7 +44,24 @@ Or run directly without installing:
 
 See [doc/0install.md](doc/0install.md) for details, updates, and release signing setup.
 
-### Option 2: Build from Source
+### Option 2: Run with Podman or Docker (Debian Multi-Stage Containers)
+
+Clean Debian runtime images (no source code or build dependencies in the final image) with two variants (`cli` and `gui`, supporting automatic Wayland / X11 / headless detection) and automatic `$HOME/codepositor-projects` workspace mounting:
+
+```bash
+# Build both codepositor:cli and codepositor:gui images
+./containers/codepositor-container.sh build
+
+# Auto-detect Wayland/X11/headless and launch (uses $HOME/codepositor-projects by default)
+./containers/codepositor-container.sh run
+
+# Or start a persistent shell to install and run any CLI AI agent inside the container
+./containers/codepositor-container.sh shell --name codepositor-agent --keep
+```
+
+See [doc/containers.md](doc/containers.md) for `--display wayland|x11`, `--dir`, audio passthrough, and Podman/Docker options.
+
+### Option 3: Build from Source
 
 Install the standard LMMS dependencies plus `libyaml-cpp-dev` (YAML support is required; CMake falls back to `FetchContent` if not installed system-wide):
 
@@ -90,6 +107,7 @@ codepositor open my-track
 * [AI Agent Workflow Guide](doc/ai-workflow.md) — Composing with coding agents, closed-loop `compare` FX matching, and integrating external stem-separation services.
 * [Sound Design & Procedural Synthesis](doc/sound-design.md) — Reusable `.preset.yaml` libraries, `xpressive` formula synths, `codepositor synth`, and Faust → LV2.
 * [Zero Install (`0install`) Guide](doc/0install.md) — Installing, updating, and publishing signed Linux `x86_64`/`arm64` feeds.
+* [Podman & Docker Containers Guide](doc/containers.md) — Multi-stage Debian `cli` / `gui` images, Wayland/X11 auto-detection, and running AI CLI agents inside containers.
 
 ---
 

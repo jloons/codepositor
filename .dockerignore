@@ -1,0 +1,9 @@
+# Exclude build artifacts, VCS metadata, and local caches from container build context
+.git
+build
+dist
+.codepositor-cache
+.codepositor-ui.yaml
+*.bak
+*.tmp
+*~

@@ -1,0 +1,164 @@
+# Multi-stage Containerfile for Codepositor (Podman & Docker compatible)
+#
+# Targets:
+#   --target cli  Minimal headless Debian runtime containing only `codepositor` CLI + plugins
+#   --target gui  Debian runtime containing both `codepositor` CLI and `codepositor-studio` GUI
+#                 with automatic Wayland / X11 / headless detection
+
+ARG DEBIAN_IMAGE=debian:trixie-slim
+
+# =============================================================================
+# Stage 1: Clean C++20 build environment (discarded from final images)
+# =============================================================================
+FROM ${DEBIAN_IMAGE} AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+	ca-certificates \
+	cmake \
+	g++ \
+	git \
+	ladspa-sdk \
+	libasound2-dev \
+	libfftw3-dev \
+	liblilv-dev \
+	libmp3lame-dev \
+	libogg-dev \
+	libpulse-dev \
+	libqt5svg5-dev \
+	libsamplerate0-dev \
+	libsdl2-dev \
+	libsndfile1-dev \
+	libvorbis-dev \
+	libyaml-cpp-dev \
+	lv2-dev \
+	ninja-build \
+	pkg-config \
+	qtbase5-dev \
+	qtbase5-dev-tools \
+	&& rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY . .
+
+# Optional CMake arguments (override at build time if desired)
+ARG CMAKE_EXTRA_ARGS="-DWANT_VST=OFF -DWANT_CARLA=OFF -DWANT_SF2=OFF -DWANT_GIG=OFF -DWANT_STK=OFF -DWANT_JACK=OFF -DWANT_PORTAUDIO=OFF -DWANT_CALF=OFF -DWANT_CMT=OFF -DWANT_SWH=OFF -DWANT_TAP=OFF -DWANT_SID=OFF -DSKIP_SUBMODULES=doc/wiki;src/3rdparty/jack2"
+ARG PLUGIN_LIST="TripleOscillator;Kicker;AudioFileProcessor;Xpressive;Lb302;Monstro;BitInvader;Organic;Vibed;Watsyn;Eq;Compressor;Delay;ReverbSC;BassBooster;Amplifier;StereoEnhancer;WaveShaper;PeakControllerEffect;MidiImport;MidiExport"
+
+RUN cmake -S /src -B /tmp/build -G Ninja \
+	-DCMAKE_BUILD_TYPE=Release \
+	-DCMAKE_INSTALL_PREFIX=/usr \
+	-DPLUGIN_LIST="${PLUGIN_LIST}" \
+	${CMAKE_EXTRA_ARGS} \
+	&& cmake --build /tmp/build -j"$(nproc)" \
+	&& DESTDIR=/opt/stage cmake --install /tmp/build --prefix /usr \
+	&& strip --strip-unneeded /opt/stage/usr/bin/codepositor /opt/stage/usr/bin/codepositor-studio || true
+
+# Precompute factory acoustic asset index into the staged share tree
+RUN mkdir -p /opt/stage/usr/share/codepositor/index \
+	&& CODEPOSITOR_DATA_DIR=/opt/stage/usr/share/codepositor \
+	CODEPOSITOR_PLUGIN_DIR=/opt/stage/usr/lib/codepositor \
+	QT_QPA_PLATFORM=offscreen \
+	/opt/stage/usr/bin/codepositor index \
+	--factory-out /opt/stage/usr/share/codepositor/index/factory-assets.yaml || true
+
+# =============================================================================
+# Stage 2A: Minimal CLI-only runtime image (`--target cli`)
+# =============================================================================
+FROM ${DEBIAN_IMAGE} AS cli
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+	bash \
+	ca-certificates \
+	curl \
+	git \
+	libasound2t64 \
+	libfftw3-double3 \
+	libfftw3-single3 \
+	liblilv-0-0 \
+	libmp3lame0 \
+	libogg0 \
+	libpulse0 \
+	libqt5core5t64 \
+	libqt5gui5t64 \
+	libqt5svg5 \
+	libqt5widgets5t64 \
+	libqt5xml5t64 \
+	libsamplerate0 \
+	libsdl2-2.0-0 \
+	libsndfile1 \
+	libvorbis0a \
+	libvorbisenc2 \
+	libvorbisfile3 \
+	libyaml-cpp0.8 \
+	&& rm -rf /var/lib/apt/lists/*
+
+# Install ONLY compiled CLI binary, plugins, factory data, and man page (no source, no dev headers)
+COPY --from=builder /opt/stage/usr/bin/codepositor /usr/bin/codepositor
+COPY --from=builder /opt/stage/usr/lib/codepositor /usr/lib/codepositor
+COPY --from=builder /opt/stage/usr/share/codepositor /usr/share/codepositor
+COPY --from=builder /opt/stage/usr/share/man/man1/codepositor.1 /usr/share/man/man1/codepositor.1
+COPY containers/entrypoint.sh /usr/local/bin/codepositor-entrypoint.sh
+RUN chmod +x /usr/local/bin/codepositor-entrypoint.sh
+
+# Create clean non-root default user and writable workspace/home (also supports Docker -u UID:GID)
+RUN useradd -m -s /bin/bash codepositor \
+	&& mkdir -p /workspace \
+	&& chown -R codepositor:codepositor /workspace /home/codepositor \
+	&& chmod 0777 /home/codepositor
+
+ENV CODEPOSITOR_VARIANT=cli \
+	CODEPOSITOR_DISPLAY=headless \
+	CODEPOSITOR_DATA_DIR=/usr/share/codepositor \
+	CODEPOSITOR_PLUGIN_DIR=/usr/lib/codepositor \
+	QT_QPA_PLATFORM=offscreen
+
+USER codepositor
+WORKDIR /workspace
+
+ENTRYPOINT ["/usr/local/bin/codepositor-entrypoint.sh"]
+CMD []
+
+# =============================================================================
+# Stage 2B: Full CLI + GUI runtime image (`--target gui`, X11 + Wayland)
+# =============================================================================
+FROM cli AS gui
+
+USER root
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+	fontconfig \
+	fonts-dejavu-core \
+	libegl1 \
+	libgl1 \
+	libwayland-client0 \
+	libx11-6 \
+	libxcb-icccm4 \
+	libxcb-image0 \
+	libxcb-keysyms1 \
+	libxcb-randr0 \
+	libxcb-render-util0 \
+	libxcb-shape0 \
+	libxcb-xfixes0 \
+	libxcb-xinerama0 \
+	libxcb-xkb1 \
+	libxkbcommon-x11-0 \
+	qtwayland5 \
+	&& rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /opt/stage/usr/bin/codepositor-studio /usr/bin/codepositor-studio
+COPY --from=builder /opt/stage/usr/share/applications/codepositor-studio.desktop /usr/share/applications/codepositor-studio.desktop
+
+ENV CODEPOSITOR_VARIANT=gui \
+	CODEPOSITOR_DISPLAY=auto \
+	QT_QPA_PLATFORM=""
+
+USER codepositor
+WORKDIR /workspace
+
+ENTRYPOINT ["/usr/local/bin/codepositor-entrypoint.sh"]
+CMD []
