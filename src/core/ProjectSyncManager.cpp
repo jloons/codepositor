@@ -433,6 +433,30 @@ bool ProjectSyncManager::reconcileSingleClip(const QString& trackSlug, const QSt
 	emit diagnosticsChanged(diags);
 	if (clipEl.isNull()) { return false; }
 
+	// If reconciling an automation clip live, resolve semantic targets directly against live Song models
+	if (track->type() == Track::Type::Automation)
+	{
+		clipEl.removeAttribute(QStringLiteral("_source_file"));
+		QStringList liveSlugs;
+		const auto& allTracks = m_song->tracks();
+		for (std::size_t i = 0; i < allTracks.size(); ++i)
+		{
+			liveSlugs.append(trackSlugForTrack(allTracks[i], static_cast<int>(i + 1)));
+		}
+		for (QDomElement obj = clipEl.firstChildElement(QStringLiteral("object"));
+			!obj.isNull();
+			obj = obj.nextSiblingElement(QStringLiteral("object")))
+		{
+			if (!obj.hasAttribute(QStringLiteral("semantic_target"))) { continue; }
+			const QString sem = obj.attribute(QStringLiteral("semantic_target"));
+			if (AutomatableModel* m = ProjectYamlFormat::resolveAutomationTargetInSong(m_song, liveSlugs, sem))
+			{
+				obj.setAttribute(QStringLiteral("id"), m->id());
+			}
+			obj.removeAttribute(QStringLiteral("semantic_target"));
+		}
+	}
+
 	const QString targetName = clipEl.attribute(QStringLiteral("name"));
 	Clip* existing = nullptr;
 	for (Clip* c : track->getClips())
@@ -452,6 +476,10 @@ bool ProjectSyncManager::reconcileSingleClip(const QString& trackSlug, const QSt
 	{
 		Clip* created = track->createClip(clipEl.attribute(QStringLiteral("pos")).toInt());
 		if (created) { created->restoreState(clipEl); }
+	}
+	if (track->type() == Track::Type::Automation)
+	{
+		AutomationClip::resolveAllIDs();
 	}
 	m_song->updateLength();
 	return true;

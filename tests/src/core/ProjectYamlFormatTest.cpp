@@ -22,7 +22,11 @@
  *
  */
 
+#include "AutomationClip.h"
+#include "Engine.h"
 #include "ProjectYamlFormat.h"
+#include "Song.h"
+#include "Track.h"
 
 #include <QDir>
 #include <QDomDocument>
@@ -277,6 +281,153 @@ private slots:
 		QVERIFY(rtText.contains(QStringLiteral("threshold: -16")));
 		QVERIFY(rtText.contains(QStringLiteral("ratio: 3.5")));
 		QVERIFY(!rtText.contains(QStringLiteral("scale_type")));
+	}
+
+	void bidirectionalAutomationTargetsAndListTargets()
+	{
+		using namespace lmms;
+
+		QTemporaryDir tmp;
+		QVERIFY(tmp.isValid());
+		const QString projDir = tmp.filePath("auto-song");
+		QVERIFY(ProjectYamlFormat::scaffoldProject(projDir, QStringLiteral("AutoSong")));
+
+		// Enable filter on starter track
+		QFile tf(QDir(projDir).filePath("tracks/01_synth/track.yaml"));
+		QVERIFY(tf.open(QIODevice::WriteOnly | QIODevice::Text));
+		tf.write(
+			"name: Lead Synth\n"
+			"type: instrument\n"
+			"instrument: tripleoscillator\n"
+			"vol: 70\n"
+			"mixer_channel: 0\n"
+			"params:\n"
+			"  wavetype0: 2\n"
+			"  vol0: 55\n"
+			"eldata:\n"
+			"  attrs:\n"
+			"    fwet: 1\n"
+			"    ftype: 0\n"
+			"    fcut: 450\n"
+			"    fres: 0.7\n");
+		tf.close();
+
+		// Add automation track targeting eldata/fcut, track vol, mixer volume, and project bpm
+		QDir(projDir).mkpath("tracks/02_auto/clips");
+		QFile atf(QDir(projDir).filePath("tracks/02_auto/track.yaml"));
+		QVERIFY(atf.open(QIODevice::WriteOnly | QIODevice::Text));
+		atf.write("name: Automation\ntype: automation\n");
+		atf.close();
+
+		QFile acf(QDir(projDir).filePath("tracks/02_auto/clips/01_sweep.yaml"));
+		QVERIFY(acf.open(QIODevice::WriteOnly | QIODevice::Text));
+		acf.write(
+			"name: Filter Sweep\n"
+			"kind: automation\n"
+			"position: \"1:1\"\n"
+			"length: \"2b\"\n"
+			"progression: linear\n"
+			"targets:\n"
+			"  - tracks/01_synth/eldata/fcut\n"
+			"  - tracks/01_synth/vol\n"
+			"  - mixer/0/volume\n"
+			"  - project/bpm\n"
+			"points:\n"
+			"  - {at: \"1:1\", value: 450}\n"
+			"  - {at: \"2:4\", value: 3600}\n");
+		acf.close();
+
+		QFile pf(QDir(projDir).filePath("project.yaml"));
+		QVERIFY(pf.open(QIODevice::WriteOnly | QIODevice::Text));
+		pf.write("format_version: 1\nname: AutoSong\nbpm: 110\ntime_signature: \"4/4\"\nmaster_volume: 100\ntracks:\n  - 01_synth\n  - 02_auto\n");
+		pf.close();
+
+		const YamlCompileResult compiled = ProjectYamlFormat::compileProject(projDir, false);
+		QVERIFY2(compiled.ok, qPrintable(compiled.diagnostics.empty() ? "" : compiled.diagnostics[0].message));
+
+		// Load into live LMMS Song and verify all 4 AutomatableModel* objects actually resolve
+		Engine::init(true);
+		Song* song = Engine::getSong();
+		song->loadProject(projDir);
+
+		AutomationClip* loadedAutoClip = nullptr;
+		for (Track* tr : song->tracks())
+		{
+			if (tr->type() == Track::Type::Automation)
+			{
+				for (Clip* c : tr->getClips())
+				{
+					loadedAutoClip = dynamic_cast<AutomationClip*>(c);
+				}
+			}
+		}
+		QVERIFY(loadedAutoClip != nullptr);
+		QCOMPARE(loadedAutoClip->objects().size(), 4);
+
+		// Verify listAutomationTargets discovers tracks/01_synth/eldata/fcut and project/bpm
+		const auto targets = ProjectYamlFormat::listAutomationTargets(song, compiled.trackSlugs);
+		bool foundFcut = false;
+		bool foundBpm = false;
+		for (const auto& ti : targets)
+		{
+			if (ti.target == QStringLiteral("tracks/01_synth/eldata/fcut")) { foundFcut = true; }
+			if (ti.target == QStringLiteral("project/bpm")) { foundBpm = true; }
+		}
+		QVERIFY(foundFcut);
+		QVERIFY(foundBpm);
+
+		// Save back to YAML via Song (GUI round-trip) and verify semantic targets survive
+		const QString rtDir = tmp.filePath("auto-song-rt");
+		QVERIFY(QDir().mkpath(rtDir));
+		QVERIFY(song->saveProjectFile(rtDir, false));
+
+		QFile rtClip(QDir(rtDir).filePath("tracks/02_automation/clips/01_filter_sweep.yaml"));
+		QVERIFY(rtClip.open(QIODevice::ReadOnly | QIODevice::Text));
+		const QString rtClipText = QString::fromUtf8(rtClip.readAll());
+		QVERIFY(rtClipText.contains(QStringLiteral("tracks/01_lead_synth/eldata/fcut")));
+		QVERIFY(rtClipText.contains(QStringLiteral("tracks/01_lead_synth/vol")));
+		QVERIFY(rtClipText.contains(QStringLiteral("mixer/00_master/volume")));
+		QVERIFY(rtClipText.contains(QStringLiteral("project/bpm")));
+		QVERIFY(!rtClipText.contains(QStringLiteral("id:")));
+
+		// Reload the round-tripped YAML project and confirm all 4 links still resolve
+		song->loadProject(rtDir);
+		AutomationClip* reloadedClip = nullptr;
+		for (Track* tr : song->tracks())
+		{
+			if (tr->type() == Track::Type::Automation)
+			{
+				for (Clip* c : tr->getClips())
+				{
+					reloadedClip = dynamic_cast<AutomationClip*>(c);
+				}
+			}
+		}
+		QVERIFY(reloadedClip != nullptr);
+		QCOMPARE(reloadedClip->objects().size(), 4);
+		Engine::destroy();
+
+		// Invalid target must produce a compile error (no silent failure)
+		QFile badClip(QDir(projDir).filePath("tracks/02_auto/clips/01_sweep.yaml"));
+		QVERIFY(badClip.open(QIODevice::WriteOnly | QIODevice::Text));
+		badClip.write(
+			"name: Bad Sweep\n"
+			"kind: automation\n"
+			"position: \"1:1\"\n"
+			"length: \"2b\"\n"
+			"targets: [\"tracks/01_synth/instrumenttrack\"]\n"
+			"points:\n"
+			"  - {at: \"1:1\", value: 1}\n");
+		badClip.close();
+
+		const YamlCompileResult badRes = ProjectYamlFormat::compileProject(projDir, false);
+		QVERIFY(!badRes.ok);
+		bool sawUnresolved = false;
+		for (const auto& d : badRes.diagnostics)
+		{
+			if (d.message.contains(QStringLiteral("Unresolved automation target"))) { sawUnresolved = true; }
+		}
+		QVERIFY(sawUnresolved);
 	}
 };
 

@@ -226,6 +226,11 @@ public:
 		return &m_panningModel;
 	}
 
+	InstrumentSoundShaping * soundShaping()
+	{
+		return &m_soundShaping;
+	}
+
 	IntModel* pitchRangeModel()
 	{
 		return &m_pitchRangeModel;

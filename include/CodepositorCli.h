@@ -58,6 +58,7 @@ private:
 	static int cmdPreset(const QStringList& args);
 	static int cmdListPlugins(const QString& kind, const QStringList& args);
 	static int cmdListSamples(const QStringList& args);
+	static int cmdListTargets(const QStringList& args);
 	static int cmdDescribePlugin(const QStringList& args);
 	static int cmdSynth(const QStringList& args);
 	static int cmdIndex(const QStringList& args);

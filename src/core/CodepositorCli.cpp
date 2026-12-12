@@ -875,6 +875,7 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 
 	// Validate mixer channels' fx_chain
 	const QDir mixerDir(QDir(projectRoot).filePath(QStringLiteral("mixer")));
+	std::map<QString, std::vector<QString>> mixerFxNames; // channel key (idx & slug) -> ordered effect names
 	if (mixerDir.exists())
 	{
 		for (const QString& mf : mixerDir.entryList({QStringLiteral("*.yaml"), QStringLiteral("*.yml")}, QDir::Files, QDir::Name))
@@ -883,12 +884,147 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 			try
 			{
 				const YAML::Node node = YAML::LoadFile(toStd(mFile));
-				if (node && node.IsMap() && node["fx_chain"])
+				if (node && node.IsMap())
 				{
-					validateFxChainNode(node["fx_chain"], mFile);
+					if (node["fx_chain"]) { validateFxChainNode(node["fx_chain"], mFile); }
+					const int idx = node["index"] ? node["index"].as<int>(0) : 0;
+					const QString name = node["name"] ? QString::fromStdString(node["name"].as<std::string>(""))
+						: QFileInfo(mFile).completeBaseName();
+					const QString slug = QStringLiteral("%1_%2")
+						.arg(idx, 2, 10, QLatin1Char('0'))
+						.arg(MusicalNotation::slugify(name, QStringLiteral("channel")));
+					std::vector<QString> fxList;
+					if (node["fx_chain"] && node["fx_chain"]["effects"] && node["fx_chain"]["effects"].IsSequence())
+					{
+						for (const auto& eNode : node["fx_chain"]["effects"])
+						{
+							if (eNode.IsMap() && eNode["name"])
+							{
+								fxList.push_back(QString::fromStdString(eNode["name"].as<std::string>("")));
+							}
+						}
+					}
+					mixerFxNames[QString::number(idx)] = fxList;
+					mixerFxNames[slug.toLower()] = fxList;
 				}
 			}
 			catch (...) {}
+		}
+	}
+
+	// Validate plugin parameter names inside automation clip `targets:`
+	if (tracksDir.exists())
+	{
+		std::map<QString, QString> trackInstrument;
+		std::map<QString, std::vector<QString>> trackFxNames;
+		for (const QString& sub : tracksDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name))
+		{
+			const QString trackFile = tracksDir.filePath(sub + QStringLiteral("/track.yaml"));
+			if (!QFileInfo::exists(trackFile)) { continue; }
+			try
+			{
+				const YAML::Node node = YAML::LoadFile(toStd(trackFile));
+				if (!node || !node.IsMap()) { continue; }
+				QString instName;
+				if (node["instrument"])
+				{
+					instName = QString::fromStdString(node["instrument"].as<std::string>(""));
+				}
+				else if (node["preset"])
+				{
+					const QString pRef = QString::fromStdString(node["preset"].as<std::string>(""));
+					const QString pPath = QFileInfo(pRef).isAbsolute() ? pRef : QDir(projectRoot).filePath(pRef);
+					if (QFileInfo::exists(pPath))
+					{
+						const YAML::Node pNode = YAML::LoadFile(toStd(pPath));
+						if (pNode && pNode["instrument"])
+						{
+							instName = QString::fromStdString(pNode["instrument"].as<std::string>(""));
+						}
+					}
+				}
+				if (instName.isEmpty()) { instName = QStringLiteral("tripleoscillator"); }
+				trackInstrument[sub.toLower()] = instName;
+				std::vector<QString> fxList;
+				if (node["fx_chain"] && node["fx_chain"]["effects"] && node["fx_chain"]["effects"].IsSequence())
+				{
+					for (const auto& eNode : node["fx_chain"]["effects"])
+					{
+						if (eNode.IsMap() && eNode["name"])
+						{
+							fxList.push_back(QString::fromStdString(eNode["name"].as<std::string>("")));
+						}
+					}
+				}
+				trackFxNames[sub.toLower()] = fxList;
+			}
+			catch (...) {}
+		}
+
+		for (const QString& sub : tracksDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name))
+		{
+			const QDir clipsDir(tracksDir.filePath(sub + QStringLiteral("/clips")));
+			if (!clipsDir.exists()) { continue; }
+			for (const QString& cf : clipsDir.entryList({QStringLiteral("*.yaml"), QStringLiteral("*.yml")}, QDir::Files, QDir::Name))
+			{
+				const QString cPath = clipsDir.filePath(cf);
+				try
+				{
+					const YAML::Node cNode = YAML::LoadFile(toStd(cPath));
+					if (!cNode || !cNode.IsMap() || !cNode["targets"] || !cNode["targets"].IsSequence()) { continue; }
+					for (const auto& tNode : cNode["targets"])
+					{
+						const QString target = QString::fromStdString(tNode.as<std::string>("")).trimmed();
+						const QStringList parts = target.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+						const auto mark = tNode.Mark();
+						if (parts.size() == 4 && parts[0] == QStringLiteral("tracks") && parts[2] == QStringLiteral("params"))
+						{
+							const auto it = trackInstrument.find(parts[1].toLower());
+							if (it != trackInstrument.end())
+							{
+								const auto validKeys = getInstrumentKeys(it->second);
+								if (validKeys.has_value() && !validKeys->empty() && validKeys->count(parts[3]) == 0)
+								{
+									const QString hint = findCaseInsensitiveMatch(parts[3], *validKeys);
+									QString msg = QStringLiteral("Unknown instrument parameter '%1' in automation target '%2' (instrument '%3')")
+										.arg(parts[3], target, it->second);
+									if (!hint.isEmpty()) { msg += QStringLiteral(" (did you mean '%1'?)").arg(hint); }
+									diagnostics.push_back(YamlDiagnostic{YamlDiagnostic::Severity::Error, cPath,
+										mark.line >= 0 ? mark.line + 1 : 0, mark.column >= 0 ? mark.column + 1 : 0, msg});
+								}
+							}
+						}
+						else if (parts.size() == 5 && (parts[0] == QStringLiteral("tracks") || parts[0] == QStringLiteral("mixer"))
+							&& parts[2] == QStringLiteral("fx"))
+						{
+							const QString pKey = parts[4];
+							if (pKey == QStringLiteral("wet") || pKey == QStringLiteral("on") || pKey == QStringLiteral("autoquit"))
+							{
+								continue;
+							}
+							bool okIdx = false;
+							const int fxIdx = parts[3].toInt(&okIdx);
+							const auto& fxMap = (parts[0] == QStringLiteral("tracks")) ? trackFxNames : mixerFxNames;
+							const auto fit = fxMap.find(parts[1].toLower());
+							if (okIdx && fit != fxMap.end() && fxIdx >= 0 && static_cast<std::size_t>(fxIdx) < fit->second.size())
+							{
+								const QString& effName = fit->second[static_cast<std::size_t>(fxIdx)];
+								const auto effInfo = getEffectInfo(effName);
+								if (effInfo.has_value() && !effInfo->second.empty() && effInfo->second.count(pKey) == 0)
+								{
+									const QString hint = findCaseInsensitiveMatch(pKey, effInfo->second);
+									QString msg = QStringLiteral("Unknown effect parameter '%1' in automation target '%2' (effect '%3')")
+										.arg(pKey, target, effName);
+									if (!hint.isEmpty()) { msg += QStringLiteral(" (did you mean '%1'?)").arg(hint); }
+									diagnostics.push_back(YamlDiagnostic{YamlDiagnostic::Severity::Error, cPath,
+										mark.line >= 0 ? mark.line + 1 : 0, mark.column >= 0 ? mark.column + 1 : 0, msg});
+								}
+							}
+						}
+					}
+				}
+				catch (...) {}
+			}
 		}
 	}
 
@@ -936,6 +1072,7 @@ void CodepositorCli::printHelp()
 		"  list-instruments                     List installed instrument plugins\n"
 		"  list-effects                         List installed audio effect plugins\n"
 		"  list-samples [--query <text>]        List available audio samples\n"
+		"  list-targets [dir] [filter]          List automatable semantic target paths for clips\n"
 		"  describe-plugin <name> [options...]  Inspect instrument/effect params, controls & YAML snippet\n"
 		"  theory <scale|chord|progression> ... Compute scales, jazz chords & voice-led progressions\n"
 		"  groove <clip.yaml> [options...]      Apply swing & humanization to a MIDI clip YAML\n"
@@ -1011,6 +1148,7 @@ int CodepositorCli::run(int argc, char** argv)
 	if (cmd == QStringLiteral("list-instruments")) { return cmdListPlugins(QStringLiteral("instrument"), args); }
 	if (cmd == QStringLiteral("list-effects")) { return cmdListPlugins(QStringLiteral("effect"), args); }
 	if (cmd == QStringLiteral("list-samples")) { return cmdListSamples(args); }
+	if (cmd == QStringLiteral("list-targets")) { return cmdListTargets(args); }
 	if (cmd == QStringLiteral("describe-plugin")) { return cmdDescribePlugin(args); }
 	if (cmd == QStringLiteral("synth")) { return cmdSynth(args); }
 	if (cmd == QStringLiteral("index")) { return cmdIndex(args); }
@@ -1400,7 +1538,8 @@ int CodepositorCli::cmdSchema(const QStringList& rawArgs)
 			<< "position: \"1:1\"\n"
 			<< "length: \"4b\"\n"
 			<< "progression: linear       # discrete | linear | cubic\n"
-			<< "targets: [\"tracks/01_keys/instrumenttrack\"]\n"
+			<< "targets:\n"
+			<< "  - \"tracks/01_keys/eldata/fcut\"   # run `codepositor list-targets` for all valid paths\n"
 			<< "points:\n"
 			<< "  - {at: \"1:1\", value: 400}\n"
 			<< "  - {at: \"5:1\", value: 4200}\n\n";
@@ -1862,6 +2001,93 @@ int CodepositorCli::cmdListSamples(const QStringList& rawArgs)
 	YAML::Node items(YAML::NodeType::Sequence);
 	for (const auto& e : hits) { items.push_back(assetEntryToYaml(e)); }
 	out["samples"] = items;
+	writeOut(out, fmt);
+	return EXIT_SUCCESS;
+}
+
+int CodepositorCli::cmdListTargets(const QStringList& rawArgs)
+{
+	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor list-targets [project-dir] [track-slug|mixer-index|project]\n"
+			<< "List canonical automatable target paths (for automation clip `targets:`) with ranges and current values.\n";
+		return EXIT_SUCCESS;
+	}
+
+	const OutputFormat fmt = extractFormat(args);
+	QString projectDir = QDir::currentPath();
+	QString filter;
+	if (args.size() >= 2)
+	{
+		projectDir = args[0];
+		filter = args[1];
+	}
+	else if (args.size() == 1)
+	{
+		if (ProjectYamlFormat::isProjectPath(args[0]) || QFileInfo(args[0]).isDir())
+		{
+			projectDir = args[0];
+		}
+		else
+		{
+			filter = args[0];
+		}
+	}
+
+	if (!ProjectYamlFormat::isProjectPath(projectDir))
+	{
+		QTextStream err(stderr);
+		err << "Error: '" << projectDir << "' is not a Codepositor YAML project directory (missing project.yaml).\n";
+		return EXIT_FAILURE;
+	}
+
+	const YamlCompileResult compiled = ProjectYamlFormat::compileProject(projectDir, false);
+	if (!compiled.ok)
+	{
+		QTextStream err(stderr);
+		for (const auto& d : compiled.diagnostics)
+		{
+			if (d.severity == YamlDiagnostic::Severity::Error)
+			{
+				err << d.file << ":" << d.line << ": " << d.message << "\n";
+			}
+		}
+		return EXIT_FAILURE;
+	}
+
+	Engine::init(true);
+	PluginFactory::setupSearchPaths();
+	Song* song = Engine::getSong();
+
+	QTemporaryDir tmpDir;
+	DataFile df(compiled.compiledXml);
+	const QString staged = tmpDir.filePath(QStringLiteral("targets.mmp"));
+	df.writeFile(staged);
+	song->loadProject(staged);
+
+	const auto targets = ProjectYamlFormat::listAutomationTargets(song, compiled.trackSlugs, filter);
+	Engine::destroy();
+
+	YAML::Node out(YAML::NodeType::Map);
+	out["project"] = toStd(compiled.projectRoot);
+	if (!filter.isEmpty()) { out["filter"] = toStd(filter); }
+	out["count"] = static_cast<int>(targets.size());
+	YAML::Node seq(YAML::NodeType::Sequence);
+	for (const auto& t : targets)
+	{
+		YAML::Node item(YAML::NodeType::Map);
+		item.SetStyle(YAML::EmitterStyle::Flow);
+		item["target"] = toStd(t.target);
+		if (!t.label.isEmpty()) { item["label"] = toStd(t.label); }
+		item["min"] = round2(t.minVal);
+		item["max"] = round2(t.maxVal);
+		item["value"] = round2(t.value);
+		if (t.isLogarithmic) { item["scale"] = "log"; }
+		seq.push_back(item);
+	}
+	out["targets"] = seq;
 	writeOut(out, fmt);
 	return EXIT_SUCCESS;
 }

@@ -45,8 +45,24 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include "AudioBusHandle.h"
+#include "AutomatableModel.h"
 #include "ConfigManager.h"
+#include "Effect.h"
+#include "EffectChain.h"
+#include "EffectControls.h"
+#include "Engine.h"
+#include "EnvelopeAndLfoParameters.h"
+#include "Instrument.h"
+#include "InstrumentSoundShaping.h"
+#include "InstrumentTrack.h"
+#include "Mixer.h"
+#include "ProjectJournal.h"
 #include "ProjectVersion.h"
+#include "SampleTrack.h"
+#include "SerializingObject.h"
+#include "Song.h"
+#include "Track.h"
 #include "lmmsversion.h"
 
 namespace lmms
@@ -206,19 +222,36 @@ int trackTypeFromString(const QString& typeStr)
 	return -1;
 }
 
-//! Check if a child element is a plain non-automated logarithmic AutomatableModel wrapper
-//! (e.g., <threshold id="123" value="-16" scale_type="log"/>) that can be represented cleanly as a flat YAML attr.
-bool isFlattenableLogModelChild(const QDomElement& child, const std::set<QString>* automatedIds)
+//! Read an AutomatableModel value that may be serialized either as an XML attribute
+//! or as a child element (<name id="..." value="..."/>).
+QString readModelAttrOrChild(const QDomElement& elem, const QString& name, const QString& fallback = QString())
+{
+	if (elem.hasAttribute(name)) { return elem.attribute(name); }
+	const QDomElement child = elem.firstChildElement(name);
+	if (!child.isNull() && child.hasAttribute(QStringLiteral("value")))
+	{
+		return child.attribute(QStringLiteral("value"));
+	}
+	return fallback;
+}
+
+//! Check if a child element is a plain AutomatableModel wrapper
+//! (e.g., <threshold id="123" value="-16" scale_type="log"/> or an automated param whose ID has a semantic path)
+//! that can be represented cleanly as a flat YAML attr.
+bool isFlattenableModelChild(const QDomElement& child, const std::set<QString>* automatedIds,
+	const std::map<QString, QString>* idToSemantic = nullptr)
 {
 	if (!child.firstChildElement().isNull() || !child.text().trimmed().isEmpty()) { return false; }
 	if (!child.hasAttribute(QStringLiteral("value"))) { return false; }
-	if (child.attribute(QStringLiteral("scale_type")) != QStringLiteral("log")) { return false; }
+	if (!child.hasAttribute(QStringLiteral("scale_type"))) { return false; }
 	if (child.hasAttribute(QStringLiteral("nodename")) || child.tagName() == QStringLiteral("automatablemodel"))
 	{
 		return false;
 	}
-	if (automatedIds && child.hasAttribute(QStringLiteral("id"))
-		&& automatedIds->count(child.attribute(QStringLiteral("id"))) > 0)
+	const QString childId = child.attribute(QStringLiteral("id"));
+	const bool isAutomated = automatedIds && !childId.isEmpty() && automatedIds->count(childId) > 0;
+	const bool hasSemantic = idToSemantic && !childId.isEmpty() && idToSemantic->count(childId) > 0;
+	if (isAutomated && !hasSemantic)
 	{
 		return false;
 	}
@@ -236,11 +269,12 @@ bool isFlattenableLogModelChild(const QDomElement& child, const std::set<QString
 
 //! Convert generic XML element (e.g., plugin settings, FX effect, eldata) to compact YAML, extracting large blobs
 YAML::Node xmlElementToYaml(const QDomElement& elem, const QString& projectDir, const QString& blobPrefix,
-	int& blobCounter, const std::set<QString>* automatedIds = nullptr)
+	int& blobCounter, const std::set<QString>* automatedIds = nullptr,
+	const std::map<QString, QString>* idToSemantic = nullptr)
 {
 	YAML::Node node(YAML::NodeType::Map);
 
-	// Attributes sorted deterministically (including flattened non-automated logarithmic child models)
+	// Attributes sorted deterministically (including flattened logarithmic/semantically-linked child models)
 	std::map<QString, QString> mergedAttrs;
 	const auto attrs = elem.attributes();
 	for (int i = 0; i < attrs.count(); ++i)
@@ -253,7 +287,7 @@ YAML::Node xmlElementToYaml(const QDomElement& elem, const QString& projectDir, 
 	YAML::Node children(YAML::NodeType::Sequence);
 	for (QDomElement child = elem.firstChildElement(); !child.isNull(); child = child.nextSiblingElement())
 	{
-		if (isFlattenableLogModelChild(child, automatedIds) && mergedAttrs.count(child.tagName()) == 0)
+		if (isFlattenableModelChild(child, automatedIds, idToSemantic) && mergedAttrs.count(child.tagName()) == 0)
 		{
 			mergedAttrs[child.tagName()] = child.attribute(QStringLiteral("value"));
 			continue;
@@ -274,7 +308,7 @@ YAML::Node xmlElementToYaml(const QDomElement& elem, const QString& projectDir, 
 			continue;
 		}
 
-		YAML::Node childObj = xmlElementToYaml(child, projectDir, blobPrefix, blobCounter, automatedIds);
+		YAML::Node childObj = xmlElementToYaml(child, projectDir, blobPrefix, blobCounter, automatedIds, idToSemantic);
 		childObj["tag"] = u8str(child.tagName());
 		children.push_back(childObj);
 	}
@@ -391,10 +425,11 @@ void yamlToXmlElement(const YAML::Node& node, const QString& projectRoot, const 
 
 //! Serialize an <fxchain> element into a readable YAML list of effects
 YAML::Node fxChainToYaml(const QDomElement& fxChainElem, const QString& projectDir, const QString& blobPrefix,
-	int& blobCounter, const std::set<QString>* automatedIds = nullptr)
+	int& blobCounter, const std::set<QString>* automatedIds = nullptr,
+	const std::map<QString, QString>* idToSemantic = nullptr)
 {
 	YAML::Node fxNode(YAML::NodeType::Map);
-	fxNode["enabled"] = (fxChainElem.attribute(QStringLiteral("enabled"), QStringLiteral("0")) == QStringLiteral("1"));
+	fxNode["enabled"] = (readModelAttrOrChild(fxChainElem, QStringLiteral("enabled"), QStringLiteral("0")) == QStringLiteral("1"));
 	YAML::Node effects(YAML::NodeType::Sequence);
 	for (QDomElement eff = fxChainElem.firstChildElement(QStringLiteral("effect"));
 		!eff.isNull();
@@ -402,11 +437,11 @@ YAML::Node fxChainToYaml(const QDomElement& fxChainElem, const QString& projectD
 	{
 		YAML::Node eNode(YAML::NodeType::Map);
 		eNode["name"] = u8str(eff.attribute(QStringLiteral("name")));
-		eNode["on"] = (eff.attribute(QStringLiteral("on"), QStringLiteral("1")) == QStringLiteral("1"));
-		eNode["wet"] = eff.attribute(QStringLiteral("wet"), QStringLiteral("1")).toDouble();
-		if (eff.hasAttribute(QStringLiteral("autoquit")))
+		eNode["on"] = (readModelAttrOrChild(eff, QStringLiteral("on"), QStringLiteral("1")) == QStringLiteral("1"));
+		eNode["wet"] = readModelAttrOrChild(eff, QStringLiteral("wet"), QStringLiteral("1")).toDouble();
+		if (eff.hasAttribute(QStringLiteral("autoquit")) || !eff.firstChildElement(QStringLiteral("autoquit")).isNull())
 		{
-			eNode["autoquit"] = (eff.attribute(QStringLiteral("autoquit")) == QStringLiteral("1"));
+			eNode["autoquit"] = (readModelAttrOrChild(eff, QStringLiteral("autoquit"), QStringLiteral("1")) == QStringLiteral("1"));
 		}
 
 		// Capture plugin key (for LADSPA/LV2) cleanly
@@ -422,14 +457,19 @@ YAML::Node fxChainToYaml(const QDomElement& fxChainElem, const QString& projectD
 			if (keyMap.size() > 0) { eNode["plugin_key"] = keyMap; }
 		}
 
-		// Preserve all plugin control children generically
+		// Preserve all plugin control children generically (skipping effect-level AutomatableModel wrappers)
 		YAML::Node controls(YAML::NodeType::Sequence);
 		for (QDomElement c = eff.firstChildElement(); !c.isNull(); c = c.nextSiblingElement())
 		{
-			if (c.tagName() == QStringLiteral("key")) { continue; }
+			const QString cTag = c.tagName();
+			if (cTag == QStringLiteral("key") || cTag == QStringLiteral("on")
+				|| cTag == QStringLiteral("wet") || cTag == QStringLiteral("autoquit"))
+			{
+				continue;
+			}
 			YAML::Node cYaml = xmlElementToYaml(c, projectDir, blobPrefix + QStringLiteral("_fx"), blobCounter,
-				automatedIds);
-			cYaml["tag"] = u8str(c.tagName());
+				automatedIds, idToSemantic);
+			cYaml["tag"] = u8str(cTag);
 			controls.push_back(cYaml);
 		}
 		if (controls.size() > 0) { eNode["controls"] = controls; }
@@ -503,46 +543,205 @@ QDomElement yamlToFxChainDom(const YAML::Node& fxNode, const QString& projectRoo
 //! Check whether an <eldata> element is completely untouched default values
 bool isDefaultEldata(const QDomElement& eldata)
 {
-	if (eldata.attribute(QStringLiteral("fwet"), QStringLiteral("0")).toDouble() != 0.0) { return false; }
+	if (readModelAttrOrChild(eldata, QStringLiteral("fwet"), QStringLiteral("0")).toDouble() != 0.0) { return false; }
+	for (const char* attrName : {"fcut", "fres", "ftype"})
+	{
+		if (!eldata.firstChildElement(QString::fromLatin1(attrName)).isNull()) { return false; }
+	}
 	for (const char* childName : {"elvol", "elcut", "elres"})
 	{
 		const QDomElement c = eldata.firstChildElement(QString::fromLatin1(childName));
 		if (c.isNull()) { continue; }
-		if (c.attribute(QStringLiteral("amt"), QStringLiteral("0")).toDouble() != 0.0) { return false; }
-		if (c.attribute(QStringLiteral("lamt"), QStringLiteral("0")).toDouble() != 0.0) { return false; }
-		if (c.attribute(QStringLiteral("ctlenvamt"), QStringLiteral("0")).toDouble() != 0.0) { return false; }
+		if (readModelAttrOrChild(c, QStringLiteral("amt"), QStringLiteral("0")).toDouble() != 0.0) { return false; }
+		if (readModelAttrOrChild(c, QStringLiteral("lamt"), QStringLiteral("0")).toDouble() != 0.0) { return false; }
+		if (readModelAttrOrChild(c, QStringLiteral("ctlenvamt"), QStringLiteral("0")).toDouble() != 0.0) { return false; }
+		if (!c.firstChildElement().isNull()) { return false; }
 	}
 	return true;
 }
 
-//! Build a map of numeric jo_id_t -> semantic path across an LMMS DataFile DOM
-void collectSemanticIds(const QDomElement& elem, const QString& prefix, std::map<QString, QString>& idToSemantic)
+//! Register a child AutomatableModel element's numeric jo_id_t -> canonical semantic path
+void recordChildModelId(const QDomElement& child, const QString& semanticPath,
+	std::map<QString, QString>& idToSemantic)
 {
-	if (elem.hasAttribute(QStringLiteral("id")))
+	if (child.isNull() || !child.hasAttribute(QStringLiteral("id"))) { return; }
+	const QString rawId = child.attribute(QStringLiteral("id"));
+	if (rawId.isEmpty() || rawId == QStringLiteral("0")) { return; }
+	idToSemantic[rawId] = semanticPath;
+	// Also map both raw and idToSave forms so lookup always matches <object id="..."/>
+	const jo_id_t numeric = rawId.toInt();
+	if (numeric != 0)
 	{
-		const QString id = elem.attribute(QStringLiteral("id"));
-		if (!id.isEmpty() && id != QStringLiteral("0"))
+		idToSemantic[QString::number(ProjectJournal::idToSave(numeric))] = semanticPath;
+	}
+}
+
+void collectFxChainSemanticIds(const QDomElement& fxChain, const QString& basePrefix,
+	std::map<QString, QString>& idToSemantic)
+{
+	if (fxChain.isNull()) { return; }
+	int fxIdx = 0;
+	for (QDomElement eff = fxChain.firstChildElement(QStringLiteral("effect"));
+		!eff.isNull();
+		eff = eff.nextSiblingElement(QStringLiteral("effect")), ++fxIdx)
+	{
+		const QString fxPrefix = QStringLiteral("%1/fx/%2").arg(basePrefix).arg(fxIdx);
+		for (QDomElement c = eff.firstChildElement(); !c.isNull(); c = c.nextSiblingElement())
 		{
-			idToSemantic[id] = prefix;
+			const QString tag = c.tagName();
+			if (tag == QStringLiteral("key")) { continue; }
+			if (tag == QStringLiteral("wet") || tag == QStringLiteral("on") || tag == QStringLiteral("autoquit"))
+			{
+				recordChildModelId(c, fxPrefix + QLatin1Char('/') + tag, idToSemantic);
+				continue;
+			}
+			// Effect controls container (e.g. ReverbSCControls, CompressorControls, Eq)
+			for (QDomElement paramEl = c.firstChildElement(); !paramEl.isNull(); paramEl = paramEl.nextSiblingElement())
+			{
+				const QString pKey = paramEl.hasAttribute(QStringLiteral("nodename"))
+					? paramEl.attribute(QStringLiteral("nodename"))
+					: paramEl.tagName();
+				if (!pKey.isEmpty() && paramEl.hasAttribute(QStringLiteral("id")))
+				{
+					recordChildModelId(paramEl, fxPrefix + QLatin1Char('/') + pKey, idToSemantic);
+				}
+			}
+		}
+	}
+}
+
+//! Build canonical jo_id_t -> semantic path map across an LMMS DataFile DOM
+//! using the exact grammar accepted by compileProject() Stage 2.
+void collectCanonicalSemanticIds(const QDomElement& head, const QDomElement& song,
+	std::map<QString, QString>& idToSemantic)
+{
+	// 1. Project header models
+	if (!head.isNull())
+	{
+		recordChildModelId(head.firstChildElement(QStringLiteral("bpm")), QStringLiteral("project/bpm"), idToSemantic);
+		recordChildModelId(head.firstChildElement(QStringLiteral("mastervol")),
+			QStringLiteral("project/master_volume"), idToSemantic);
+		recordChildModelId(head.firstChildElement(QStringLiteral("masterpitch")),
+			QStringLiteral("project/master_pitch"), idToSemantic);
+	}
+
+	// 2. Mixer channels, sends & FX
+	if (const QDomElement mixerEl = song.firstChildElement(QStringLiteral("mixer")); !mixerEl.isNull())
+	{
+		for (QDomElement ch = mixerEl.firstChildElement(QStringLiteral("mixerchannel"));
+			!ch.isNull();
+			ch = ch.nextSiblingElement(QStringLiteral("mixerchannel")))
+		{
+			const int num = ch.attribute(QStringLiteral("num"), QStringLiteral("0")).toInt();
+			const QString name = ch.attribute(QStringLiteral("name"), QStringLiteral("Channel %1").arg(num));
+			const QString slug = QStringLiteral("%1_%2")
+				.arg(num, 2, 10, QLatin1Char('0'))
+				.arg(MusicalNotation::slugify(name, QStringLiteral("channel")));
+			const QString chPrefix = QStringLiteral("mixer/") + slug;
+
+			recordChildModelId(ch.firstChildElement(QStringLiteral("volume")), chPrefix + QStringLiteral("/volume"), idToSemantic);
+			recordChildModelId(ch.firstChildElement(QStringLiteral("muted")), chPrefix + QStringLiteral("/muted"), idToSemantic);
+			recordChildModelId(ch.firstChildElement(QStringLiteral("soloed")), chPrefix + QStringLiteral("/soloed"), idToSemantic);
+
+			for (QDomElement s = ch.firstChildElement(QStringLiteral("send"));
+				!s.isNull();
+				s = s.nextSiblingElement(QStringLiteral("send")))
+			{
+				const int dest = s.attribute(QStringLiteral("channel"), QStringLiteral("0")).toInt();
+				recordChildModelId(s.firstChildElement(QStringLiteral("amount")),
+					QStringLiteral("%1/sends/%2").arg(chPrefix).arg(dest), idToSemantic);
+			}
+			collectFxChainSemanticIds(ch.firstChildElement(QStringLiteral("fxchain")), chPrefix, idToSemantic);
 		}
 	}
 
-	std::map<QString, int> tagCounters;
-	for (QDomElement child = elem.firstChildElement(); !child.isNull(); child = child.nextSiblingElement())
+	// 3. Tracks, instrument params, eldata, and FX
+	if (const QDomElement tc = song.firstChildElement(QStringLiteral("trackcontainer")); !tc.isNull())
 	{
-		const QString tag = child.tagName();
-		const int idx = tagCounters[tag]++;
-		QString seg = tag;
-		if (child.hasAttribute(QStringLiteral("name")) && !child.attribute(QStringLiteral("name")).isEmpty())
+		int trackNum = 0;
+		std::set<QString> usedSlugs;
+		for (QDomElement track = tc.firstChildElement(QStringLiteral("track"));
+			!track.isNull();
+			track = track.nextSiblingElement(QStringLiteral("track")))
 		{
-			seg = MusicalNotation::slugify(child.attribute(QStringLiteral("name")), tag);
+			++trackNum;
+			const int typeCode = track.attribute(QStringLiteral("type"), QStringLiteral("0")).toInt();
+			const QString typeStr = trackTypeToString(typeCode);
+			const QString trackName = track.attribute(QStringLiteral("name"), QStringLiteral("Track %1").arg(trackNum));
+			QString slug = QStringLiteral("%1_%2")
+				.arg(trackNum, 2, 10, QLatin1Char('0'))
+				.arg(MusicalNotation::slugify(trackName, typeStr));
+			int dedup = 2;
+			while (usedSlugs.count(slug) > 0)
+			{
+				slug = QStringLiteral("%1_%2_%3")
+					.arg(trackNum, 2, 10, QLatin1Char('0'))
+					.arg(MusicalNotation::slugify(trackName, typeStr))
+					.arg(dedup++);
+			}
+			usedSlugs.insert(slug);
+			const QString tPrefix = QStringLiteral("tracks/") + slug;
+
+			if (const QDomElement it = track.firstChildElement(QStringLiteral("instrumenttrack")); !it.isNull())
+			{
+				recordChildModelId(it.firstChildElement(QStringLiteral("vol")), tPrefix + QStringLiteral("/vol"), idToSemantic);
+				recordChildModelId(it.firstChildElement(QStringLiteral("pan")), tPrefix + QStringLiteral("/pan"), idToSemantic);
+				recordChildModelId(it.firstChildElement(QStringLiteral("pitch")), tPrefix + QStringLiteral("/pitch"), idToSemantic);
+				recordChildModelId(it.firstChildElement(QStringLiteral("pitchrange")), tPrefix + QStringLiteral("/pitch_range"), idToSemantic);
+
+				if (const QDomElement inst = it.firstChildElement(QStringLiteral("instrument")); !inst.isNull())
+				{
+					const QString instName = inst.attribute(QStringLiteral("name"));
+					if (const QDomElement body = inst.firstChildElement(instName); !body.isNull())
+					{
+						for (QDomElement p = body.firstChildElement(); !p.isNull(); p = p.nextSiblingElement())
+						{
+							const QString pKey = p.hasAttribute(QStringLiteral("nodename"))
+								? p.attribute(QStringLiteral("nodename"))
+								: p.tagName();
+							if (!pKey.isEmpty() && p.hasAttribute(QStringLiteral("id")))
+							{
+								recordChildModelId(p, tPrefix + QStringLiteral("/params/") + pKey, idToSemantic);
+							}
+						}
+					}
+				}
+
+				if (const QDomElement eldata = it.firstChildElement(QStringLiteral("eldata")); !eldata.isNull())
+				{
+					for (QDomElement ec = eldata.firstChildElement(); !ec.isNull(); ec = ec.nextSiblingElement())
+					{
+						const QString tag = ec.tagName();
+						if (tag == QStringLiteral("elvol") || tag == QStringLiteral("elcut") || tag == QStringLiteral("elres"))
+						{
+							for (QDomElement sub = ec.firstChildElement(); !sub.isNull(); sub = sub.nextSiblingElement())
+							{
+								const QString pKey = sub.hasAttribute(QStringLiteral("nodename"))
+									? sub.attribute(QStringLiteral("nodename"))
+									: sub.tagName();
+								if (!pKey.isEmpty() && sub.hasAttribute(QStringLiteral("id")))
+								{
+									recordChildModelId(sub,
+										QStringLiteral("%1/eldata/%2/%3").arg(tPrefix, tag, pKey), idToSemantic);
+								}
+							}
+						}
+						else if (ec.hasAttribute(QStringLiteral("id")))
+						{
+							recordChildModelId(ec, tPrefix + QStringLiteral("/eldata/") + tag, idToSemantic);
+						}
+					}
+				}
+
+				collectFxChainSemanticIds(it.firstChildElement(QStringLiteral("fxchain")), tPrefix, idToSemantic);
+			}
+			else if (const QDomElement st = track.firstChildElement(QStringLiteral("sampletrack")); !st.isNull())
+			{
+				recordChildModelId(st.firstChildElement(QStringLiteral("vol")), tPrefix + QStringLiteral("/vol"), idToSemantic);
+				recordChildModelId(st.firstChildElement(QStringLiteral("pan")), tPrefix + QStringLiteral("/pan"), idToSemantic);
+				collectFxChainSemanticIds(st.firstChildElement(QStringLiteral("fxchain")), tPrefix, idToSemantic);
+			}
 		}
-		else if (idx > 0)
-		{
-			seg = QStringLiteral("%1[%2]").arg(tag).arg(idx);
-		}
-		const QString childPrefix = prefix.isEmpty() ? seg : (prefix + QLatin1Char('/') + seg);
-		collectSemanticIds(child, childPrefix, idToSemantic);
 	}
 }
 
@@ -1208,6 +1407,7 @@ QDomElement ProjectYamlFormat::compileClipFileToDom(const QString& projectRoot, 
 		el.setAttribute(QStringLiteral("prog"), progCode);
 		el.setAttribute(QStringLiteral("tens"), node["tension"] ? node["tension"].as<double>(1.0) : 1.0);
 		if (node["color"]) { el.setAttribute(QStringLiteral("color"), nodeToQString(node["color"])); }
+		el.setAttribute(QStringLiteral("_source_file"), clipFilePath);
 
 		if (const YAML::Node points = node["points"]; points && points.IsSequence())
 		{
@@ -2014,50 +2214,448 @@ YamlCompileResult ProjectYamlFormat::compileProject(const QString& projectPath, 
 	}
 
 	// Stage 2 Link: resolve semantic automation targets to deterministic jo_id_t IDs
-	std::map<QString, jo_id_t> semanticToId;
-	jo_id_t nextId = 10000;
-	auto assignSemanticId = [&](QDomElement targetEl, const QString& semanticPath)
+	// and promote target XML attributes into <param id="..." value="..."/> child elements.
 	{
-		if (semanticToId.count(semanticPath) == 0)
+		std::set<jo_id_t> usedIds;
+		std::function<void(const QDomElement&)> collectUsedIds = [&](const QDomElement& el)
 		{
-			semanticToId[semanticPath] = nextId++;
-		}
-		targetEl.setAttribute(QStringLiteral("id"), semanticToId[semanticPath]);
-	};
+			if (el.hasAttribute(QStringLiteral("id")))
+			{
+				const jo_id_t idVal = el.attribute(QStringLiteral("id")).toInt();
+				if (idVal > 0) { usedIds.insert(idVal); }
+			}
+			for (QDomElement c = el.firstChildElement(); !c.isNull(); c = c.nextSiblingElement())
+			{
+				collectUsedIds(c);
+			}
+		};
+		collectUsedIds(head);
+		collectUsedIds(content);
 
-	// Index track elements by slug for semantic target binding
-	int trackIdx = 0;
-	for (QDomElement t = tc.firstChildElement(QStringLiteral("track"));
-		!t.isNull();
-		t = t.nextSiblingElement(QStringLiteral("track")), ++trackIdx)
-	{
-		const QString slug = trackIdx < trackDirs.size()
-			? QFileInfo(trackDirs[trackIdx]).fileName()
-			: MusicalNotation::slugify(t.attribute(QStringLiteral("name")));
-		assignSemanticId(t, QStringLiteral("tracks/") + slug);
-		if (QDomElement it = t.firstChildElement(QStringLiteral("instrumenttrack")); !it.isNull())
+		jo_id_t nextId = 10000;
+		auto allocId = [&]() -> jo_id_t
 		{
-			assignSemanticId(it, QStringLiteral("tracks/") + slug + QStringLiteral("/instrumenttrack"));
-		}
-	}
+			while (usedIds.count(nextId) > 0) { ++nextId; }
+			usedIds.insert(nextId);
+			return nextId++;
+		};
 
-	// Resolve <object semantic_target="..."/> inside automation clips
-	QDomNodeList autoObjs = dataFile.elementsByTagName(QStringLiteral("object"));
-	for (int i = 0; i < autoObjs.count(); ++i)
-	{
-		QDomElement obj = autoObjs.at(i).toElement();
-		if (obj.hasAttribute(QStringLiteral("semantic_target")))
+		// Index tracks by folder slug AND slugified track name
+		std::map<QString, QDomElement> trackByKey;
+		int trackIdx = 0;
+		for (QDomElement t = tc.firstChildElement(QStringLiteral("track"));
+			!t.isNull();
+			t = t.nextSiblingElement(QStringLiteral("track")), ++trackIdx)
 		{
-			const QString target = obj.attribute(QStringLiteral("semantic_target"));
+			const QString slug = trackIdx < trackDirs.size()
+				? QFileInfo(trackDirs[trackIdx]).fileName()
+				: MusicalNotation::slugify(t.attribute(QStringLiteral("name")));
+			trackByKey[slug.toLower()] = t;
+			const QString plain = MusicalNotation::slugify(t.attribute(QStringLiteral("name"))).toLower();
+			if (!plain.isEmpty() && trackByKey.count(plain) == 0) { trackByKey[plain] = t; }
+		}
+
+		// Index mixer channels by numeric index AND <NN>_<slug>
+		std::map<QString, QDomElement> mixerByKey;
+		for (QDomElement ch = mixerEl.firstChildElement(QStringLiteral("mixerchannel"));
+			!ch.isNull();
+			ch = ch.nextSiblingElement(QStringLiteral("mixerchannel")))
+		{
+			const int num = ch.attribute(QStringLiteral("num"), QStringLiteral("0")).toInt();
+			const QString name = ch.attribute(QStringLiteral("name"), QStringLiteral("Channel %1").arg(num));
+			const QString slug = QStringLiteral("%1_%2")
+				.arg(num, 2, 10, QLatin1Char('0'))
+				.arg(MusicalNotation::slugify(name, QStringLiteral("channel")));
+			mixerByKey[QString::number(num)] = ch;
+			mixerByKey[slug.toLower()] = ch;
+			const QString plain = MusicalNotation::slugify(name).toLower();
+			if (!plain.isEmpty() && mixerByKey.count(plain) == 0) { mixerByKey[plain] = ch; }
+		}
+
+		auto findEffectAt = [](const QDomElement& fxChain, int idx) -> QDomElement
+		{
+			if (fxChain.isNull() || idx < 0) { return QDomElement(); }
+			int cur = 0;
+			for (QDomElement e = fxChain.firstChildElement(QStringLiteral("effect"));
+				!e.isNull();
+				e = e.nextSiblingElement(QStringLiteral("effect")), ++cur)
+			{
+				if (cur == idx) { return e; }
+			}
+			return QDomElement();
+		};
+
+		auto findControlsElement = [](const QDomElement& eff) -> QDomElement
+		{
+			for (QDomElement c = eff.firstChildElement(); !c.isNull(); c = c.nextSiblingElement())
+			{
+				const QString t = c.tagName();
+				if (t != QStringLiteral("key") && t != QStringLiteral("on")
+					&& t != QStringLiteral("wet") && t != QStringLiteral("autoquit"))
+				{
+					return c;
+				}
+			}
+			return QDomElement();
+		};
+
+		auto promoteParamToElement = [&](QDomElement& parentEl, const QString& paramName,
+			const QString& fallbackValue) -> jo_id_t
+		{
+			// Reuse existing child element if present
+			for (QDomElement c = parentEl.firstChildElement(); !c.isNull(); c = c.nextSiblingElement())
+			{
+				const bool match = (!c.hasAttribute(QStringLiteral("nodename")) && c.tagName() == paramName)
+					|| (c.attribute(QStringLiteral("nodename")) == paramName);
+				if (match)
+				{
+					jo_id_t cid = c.attribute(QStringLiteral("id"), QStringLiteral("0")).toInt();
+					if (cid == 0)
+					{
+						cid = allocId();
+						c.setAttribute(QStringLiteral("id"), cid);
+					}
+					return cid;
+				}
+			}
+
+			QString initVal = fallbackValue;
+			if (parentEl.hasAttribute(paramName))
+			{
+				initVal = parentEl.attribute(paramName);
+				parentEl.removeAttribute(paramName);
+			}
+			const jo_id_t newId = allocId();
+			const bool needsQuote = paramName.isEmpty() || !paramName[0].isLetter();
+			QDomElement me = dataFile.createElement(needsQuote ? QStringLiteral("automatablemodel") : paramName);
+			if (needsQuote) { me.setAttribute(QStringLiteral("nodename"), paramName); }
+			me.setAttribute(QStringLiteral("id"), newId);
+			me.setAttribute(QStringLiteral("value"), initVal);
+			parentEl.appendChild(me);
+			return newId;
+		};
+
+		std::map<QString, jo_id_t> resolvedCache;
+
+		auto resolveAndPromoteTarget = [&](const QString& rawTarget, const QString& fallbackVal,
+			QString& errOut) -> std::optional<jo_id_t>
+		{
+			const QString target = rawTarget.trimmed();
 			if (target.startsWith(QStringLiteral("id:")))
 			{
-				obj.setAttribute(QStringLiteral("id"), target.mid(3));
+				bool okNum = false;
+				const jo_id_t idNum = target.mid(3).toInt(&okNum);
+				if (okNum && idNum > 0) { return idNum; }
+				errOut = QStringLiteral("Invalid raw automation target '%1'").arg(target);
+				return std::nullopt;
 			}
-			else if (const auto it = semanticToId.find(target); it != semanticToId.end())
+
+			if (const auto cit = resolvedCache.find(target); cit != resolvedCache.end())
 			{
-				obj.setAttribute(QStringLiteral("id"), it->second);
+				return cit->second;
 			}
-			obj.removeAttribute(QStringLiteral("semantic_target"));
+
+			const QStringList parts = target.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+			if (parts.size() < 2)
+			{
+				errOut = QStringLiteral("Invalid automation target '%1' (expected e.g. 'tracks/<slug>/eldata/fcut', "
+					"'tracks/<slug>/vol', 'mixer/<ch>/volume', or 'project/bpm'; run 'codepositor list-targets')")
+					.arg(target);
+				return std::nullopt;
+			}
+
+			QDomElement parentEl;
+			QString paramName;
+
+			if (parts[0] == QStringLiteral("project"))
+			{
+				if (parts.size() != 2)
+				{
+					errOut = QStringLiteral("Invalid project automation target '%1'").arg(target);
+					return std::nullopt;
+				}
+				parentEl = head;
+				const QString k = parts[1].toLower();
+				if (k == QStringLiteral("bpm")) { paramName = QStringLiteral("bpm"); }
+				else if (k == QStringLiteral("master_volume") || k == QStringLiteral("mastervol"))
+				{
+					paramName = QStringLiteral("mastervol");
+				}
+				else if (k == QStringLiteral("master_pitch") || k == QStringLiteral("masterpitch"))
+				{
+					paramName = QStringLiteral("masterpitch");
+				}
+				else
+				{
+					errOut = QStringLiteral("Unknown project automation target '%1' (valid: project/bpm, project/master_volume, project/master_pitch)").arg(target);
+					return std::nullopt;
+				}
+			}
+			else if (parts[0] == QStringLiteral("mixer"))
+			{
+				if (parts.size() < 3)
+				{
+					errOut = QStringLiteral("Incomplete mixer automation target '%1'").arg(target);
+					return std::nullopt;
+				}
+				const auto mit = mixerByKey.find(parts[1].toLower());
+				if (mit == mixerByKey.end())
+				{
+					errOut = QStringLiteral("Mixer channel '%1' not found for automation target '%2'").arg(parts[1], target);
+					return std::nullopt;
+				}
+				QDomElement chEl = mit->second;
+				const QString sub = parts[2].toLower();
+				if (parts.size() == 3 && (sub == QStringLiteral("volume") || sub == QStringLiteral("vol")
+					|| sub == QStringLiteral("muted") || sub == QStringLiteral("soloed")))
+				{
+					parentEl = chEl;
+					paramName = (sub == QStringLiteral("vol")) ? QStringLiteral("volume") : sub;
+				}
+				else if (sub == QStringLiteral("sends") && (parts.size() == 4 || (parts.size() == 5 && parts[4] == QStringLiteral("amount"))))
+				{
+					bool okDest = false;
+					const int destCh = parts[3].toInt(&okDest);
+					if (!okDest)
+					{
+						errOut = QStringLiteral("Invalid send channel index '%1' in target '%2'").arg(parts[3], target);
+						return std::nullopt;
+					}
+					for (QDomElement s = chEl.firstChildElement(QStringLiteral("send"));
+						!s.isNull();
+						s = s.nextSiblingElement(QStringLiteral("send")))
+					{
+						if (s.attribute(QStringLiteral("channel")).toInt() == destCh)
+						{
+							parentEl = s;
+							paramName = QStringLiteral("amount");
+							break;
+						}
+					}
+					if (parentEl.isNull())
+					{
+						errOut = QStringLiteral("Mixer channel '%1' has no send to channel %2 for target '%3'")
+							.arg(parts[1]).arg(destCh).arg(target);
+						return std::nullopt;
+					}
+				}
+				else if (sub == QStringLiteral("fx") && parts.size() == 5)
+				{
+					bool okFx = false;
+					const int fxIdx = parts[3].toInt(&okFx);
+					QDomElement eff = okFx ? findEffectAt(chEl.firstChildElement(QStringLiteral("fxchain")), fxIdx) : QDomElement();
+					if (eff.isNull())
+					{
+						errOut = QStringLiteral("Effect index %1 not found on mixer channel '%2' for target '%3'")
+							.arg(parts[3], parts[1], target);
+						return std::nullopt;
+					}
+					const QString pKey = parts[4];
+					if (pKey == QStringLiteral("wet") || pKey == QStringLiteral("on") || pKey == QStringLiteral("autoquit"))
+					{
+						parentEl = eff;
+						paramName = pKey;
+					}
+					else
+					{
+						parentEl = findControlsElement(eff);
+						if (parentEl.isNull())
+						{
+							errOut = QStringLiteral("Effect %1 on mixer channel '%2' has no controls element for target '%3'")
+								.arg(parts[3], parts[1], target);
+							return std::nullopt;
+						}
+						paramName = pKey;
+					}
+				}
+				else
+				{
+					errOut = QStringLiteral("Unsupported mixer automation target '%1' (expected mixer/<ch>/volume|muted|soloed|sends/<dest>|fx/<idx>/<param>)").arg(target);
+					return std::nullopt;
+				}
+			}
+			else if (parts[0] == QStringLiteral("tracks"))
+			{
+				if (parts.size() < 3)
+				{
+					errOut = QStringLiteral("Incomplete track automation target '%1'").arg(target);
+					return std::nullopt;
+				}
+				const auto tit = trackByKey.find(parts[1].toLower());
+				if (tit == trackByKey.end())
+				{
+					errOut = QStringLiteral("Track '%1' not found for automation target '%2'").arg(parts[1], target);
+					return std::nullopt;
+				}
+				QDomElement trackEl = tit->second;
+				QDomElement itEl = trackEl.firstChildElement(QStringLiteral("instrumenttrack"));
+				QDomElement stEl = trackEl.firstChildElement(QStringLiteral("sampletrack"));
+				QDomElement bodyEl = !itEl.isNull() ? itEl : stEl;
+				if (bodyEl.isNull())
+				{
+					errOut = QStringLiteral("Track '%1' has no automatable instrument/sample body for target '%2'")
+						.arg(parts[1], target);
+					return std::nullopt;
+				}
+
+				const QString sub = parts[2].toLower();
+				if (parts.size() == 3 && (sub == QStringLiteral("vol") || sub == QStringLiteral("pan")
+					|| sub == QStringLiteral("pitch") || sub == QStringLiteral("pitch_range")
+					|| sub == QStringLiteral("pitchrange")))
+				{
+					if ((sub == QStringLiteral("pitch") || sub == QStringLiteral("pitch_range")
+						|| sub == QStringLiteral("pitchrange")) && itEl.isNull())
+					{
+						errOut = QStringLiteral("Target '%1' is only valid on instrument tracks").arg(target);
+						return std::nullopt;
+					}
+					parentEl = bodyEl;
+					paramName = (sub == QStringLiteral("pitch_range")) ? QStringLiteral("pitchrange") : sub;
+				}
+				else if (sub == QStringLiteral("params") && parts.size() == 4)
+				{
+					if (itEl.isNull())
+					{
+						errOut = QStringLiteral("Target '%1' requires an instrument track").arg(target);
+						return std::nullopt;
+					}
+					QDomElement instWrapper = itEl.firstChildElement(QStringLiteral("instrument"));
+					const QString instName = instWrapper.attribute(QStringLiteral("name"));
+					QDomElement instBody = instWrapper.firstChildElement(instName);
+					if (instBody.isNull())
+					{
+						errOut = QStringLiteral("Track '%1' has no instrument body for target '%2'").arg(parts[1], target);
+						return std::nullopt;
+					}
+					parentEl = instBody;
+					paramName = parts[3];
+				}
+				else if (sub == QStringLiteral("eldata") && (parts.size() == 4 || parts.size() == 5))
+				{
+					if (itEl.isNull())
+					{
+						errOut = QStringLiteral("Target '%1' requires an instrument track").arg(target);
+						return std::nullopt;
+					}
+					QDomElement eldata = itEl.firstChildElement(QStringLiteral("eldata"));
+					if (eldata.isNull())
+					{
+						eldata = dataFile.createElement(QStringLiteral("eldata"));
+						itEl.appendChild(eldata);
+					}
+					if (parts.size() == 4)
+					{
+						const QString k = parts[3];
+						if (k != QStringLiteral("fwet") && k != QStringLiteral("ftype")
+							&& k != QStringLiteral("fcut") && k != QStringLiteral("fres"))
+						{
+							errOut = QStringLiteral("Unknown eldata attribute '%1' in target '%2' (valid: fwet, ftype, fcut, fres)").arg(k, target);
+							return std::nullopt;
+						}
+						parentEl = eldata;
+						paramName = k;
+					}
+					else
+					{
+						const QString envTag = parts[3];
+						if (envTag != QStringLiteral("elvol") && envTag != QStringLiteral("elcut")
+							&& envTag != QStringLiteral("elres"))
+						{
+							errOut = QStringLiteral("Unknown eldata sub-section '%1' in target '%2' (valid: elvol, elcut, elres)").arg(envTag, target);
+							return std::nullopt;
+						}
+						QDomElement envEl = eldata.firstChildElement(envTag);
+						if (envEl.isNull())
+						{
+							envEl = dataFile.createElement(envTag);
+							eldata.appendChild(envEl);
+						}
+						parentEl = envEl;
+						paramName = parts[4];
+					}
+				}
+				else if (sub == QStringLiteral("fx") && parts.size() == 5)
+				{
+					bool okFx = false;
+					const int fxIdx = parts[3].toInt(&okFx);
+					QDomElement eff = okFx ? findEffectAt(bodyEl.firstChildElement(QStringLiteral("fxchain")), fxIdx) : QDomElement();
+					if (eff.isNull())
+					{
+						errOut = QStringLiteral("Effect index %1 not found on track '%2' for target '%3'")
+							.arg(parts[3], parts[1], target);
+						return std::nullopt;
+					}
+					const QString pKey = parts[4];
+					if (pKey == QStringLiteral("wet") || pKey == QStringLiteral("on") || pKey == QStringLiteral("autoquit"))
+					{
+						parentEl = eff;
+						paramName = pKey;
+					}
+					else
+					{
+						parentEl = findControlsElement(eff);
+						if (parentEl.isNull())
+						{
+							errOut = QStringLiteral("Effect %1 on track '%2' has no controls element for target '%3'")
+								.arg(parts[3], parts[1], target);
+							return std::nullopt;
+						}
+						paramName = pKey;
+					}
+				}
+				else
+				{
+					errOut = QStringLiteral("Unresolved automation target '%1' (expected a parameter path like "
+						"'tracks/<slug>/vol', 'tracks/<slug>/eldata/fcut', 'tracks/<slug>/params/<param>', or "
+						"'tracks/<slug>/fx/<idx>/<param>'; run 'codepositor list-targets' to see valid targets)")
+						.arg(target);
+					return std::nullopt;
+				}
+			}
+			else
+			{
+				errOut = QStringLiteral("Unknown automation target root '%1' in '%2' (expected tracks/..., mixer/..., or project/...)")
+					.arg(parts[0], target);
+				return std::nullopt;
+			}
+
+			const jo_id_t assigned = promoteParamToElement(parentEl, paramName, fallbackVal);
+			resolvedCache[target] = assigned;
+			return assigned;
+		};
+
+		// Resolve <object semantic_target="..."/> inside every automation clip
+		const QDomNodeList autoClips = dataFile.elementsByTagName(QStringLiteral("automationclip"));
+		for (int ci = 0; ci < autoClips.count(); ++ci)
+		{
+			QDomElement clipEl = autoClips.at(ci).toElement();
+			const QString clipSrcFile = clipEl.attribute(QStringLiteral("_source_file"), manifestPath);
+			clipEl.removeAttribute(QStringLiteral("_source_file"));
+
+			QString firstPointVal = QStringLiteral("0");
+			if (const QDomElement firstTime = clipEl.firstChildElement(QStringLiteral("time")); !firstTime.isNull())
+			{
+				firstPointVal = firstTime.attribute(QStringLiteral("value"), QStringLiteral("0"));
+			}
+
+			for (QDomElement obj = clipEl.firstChildElement(QStringLiteral("object"));
+				!obj.isNull();
+				obj = obj.nextSiblingElement(QStringLiteral("object")))
+			{
+				if (!obj.hasAttribute(QStringLiteral("semantic_target"))) { continue; }
+				const QString target = obj.attribute(QStringLiteral("semantic_target"));
+				QString errMsg;
+				const auto resolvedId = resolveAndPromoteTarget(target, firstPointVal, errMsg);
+				if (resolvedId.has_value())
+				{
+					obj.setAttribute(QStringLiteral("id"), *resolvedId);
+				}
+				else
+				{
+					addDiagnostic(res.diagnostics, YamlDiagnostic::Severity::Error, clipSrcFile, 0, 0, errMsg);
+				}
+				obj.removeAttribute(QStringLiteral("semantic_target"));
+			}
 		}
 	}
 
@@ -2181,7 +2779,7 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 	const TimeSig sig(tsNum > 0 ? tsNum : 4, tsDen > 0 ? tsDen : 4);
 
 	std::map<QString, QString> idToSemantic;
-	collectSemanticIds(song, QString(), idToSemantic);
+	collectCanonicalSemanticIds(head, song, idToSemantic);
 
 	std::set<QString> automatedIds;
 	{
@@ -2212,12 +2810,12 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 			YAML::Node chNode(YAML::NodeType::Map);
 			chNode["index"] = num;
 			chNode["name"] = u8str(name);
-			chNode["volume"] = ch.attribute(QStringLiteral("volume"), QStringLiteral("1")).toDouble();
-			if (ch.attribute(QStringLiteral("muted"), QStringLiteral("0")) == QStringLiteral("1"))
+			chNode["volume"] = readModelAttrOrChild(ch, QStringLiteral("volume"), QStringLiteral("1")).toDouble();
+			if (readModelAttrOrChild(ch, QStringLiteral("muted"), QStringLiteral("0")) == QStringLiteral("1"))
 			{
 				chNode["muted"] = true;
 			}
-			if (ch.attribute(QStringLiteral("soloed"), QStringLiteral("0")) == QStringLiteral("1"))
+			if (readModelAttrOrChild(ch, QStringLiteral("soloed"), QStringLiteral("0")) == QStringLiteral("1"))
 			{
 				chNode["soloed"] = true;
 			}
@@ -2230,7 +2828,7 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 			{
 				if (fx.attribute(QStringLiteral("numofeffects"), QStringLiteral("0")).toInt() > 0)
 				{
-					chNode["fx_chain"] = fxChainToYaml(fx, projectDir, slug, blobCounter, &automatedIds);
+					chNode["fx_chain"] = fxChainToYaml(fx, projectDir, slug, blobCounter, &automatedIds, &idToSemantic);
 				}
 			}
 
@@ -2241,7 +2839,7 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 			{
 				YAML::Node sNode(YAML::NodeType::Map);
 				sNode["channel"] = s.attribute(QStringLiteral("channel"), QStringLiteral("0")).toInt();
-				sNode["amount"] = s.attribute(QStringLiteral("amount"), QStringLiteral("1")).toDouble();
+				sNode["amount"] = readModelAttrOrChild(s, QStringLiteral("amount"), QStringLiteral("1")).toDouble();
 				sends.push_back(sNode);
 			}
 			if (sends.size() > 0) { chNode["sends"] = sends; }
@@ -2307,18 +2905,18 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 			const QDomElement it = track.firstChildElement(QStringLiteral("instrumenttrack"));
 			if (!it.isNull())
 			{
-				tNode["vol"] = it.attribute(QStringLiteral("vol"), QStringLiteral("100")).toDouble();
-				const double pan = it.attribute(QStringLiteral("pan"), QStringLiteral("0")).toDouble();
+				tNode["vol"] = readModelAttrOrChild(it, QStringLiteral("vol"), QStringLiteral("100")).toDouble();
+				const double pan = readModelAttrOrChild(it, QStringLiteral("pan"), QStringLiteral("0")).toDouble();
 				if (pan != 0.0) { tNode["pan"] = pan; }
-				const double pitch = it.attribute(QStringLiteral("pitch"), QStringLiteral("0")).toDouble();
+				const double pitch = readModelAttrOrChild(it, QStringLiteral("pitch"), QStringLiteral("0")).toDouble();
 				if (pitch != 0.0) { tNode["pitch"] = pitch; }
-				const int pr = it.attribute(QStringLiteral("pitchrange"), QStringLiteral("1")).toInt();
+				const int pr = readModelAttrOrChild(it, QStringLiteral("pitchrange"), QStringLiteral("1")).toInt();
 				if (pr != 1) { tNode["pitch_range"] = pr; }
-				const int mch = it.attribute(QStringLiteral("mixch"), QStringLiteral("0")).toInt();
+				const int mch = readModelAttrOrChild(it, QStringLiteral("mixch"), QStringLiteral("0")).toInt();
 				if (mch != 0) { tNode["mixer_channel"] = mch; }
-				const int bn = it.attribute(QStringLiteral("basenote"), QStringLiteral("57")).toInt();
+				const int bn = readModelAttrOrChild(it, QStringLiteral("basenote"), QStringLiteral("57")).toInt();
 				if (bn != 57) { tNode["base_note"] = u8str(MusicalNotation::formatNote(bn)); }
-				if (it.attribute(QStringLiteral("usemasterpitch"), QStringLiteral("1")) == QStringLiteral("0"))
+				if (readModelAttrOrChild(it, QStringLiteral("usemasterpitch"), QStringLiteral("1")) == QStringLiteral("0"))
 				{
 					tNode["use_master_pitch"] = false;
 				}
@@ -2331,17 +2929,36 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 					const QDomElement body = inst.firstChildElement(instName);
 					if (!body.isNull())
 					{
-						// Simple flat attributes -> clean `params:` map; nested subtrees -> `instrument_raw:`
-						if (body.firstChildElement().isNull())
+						// Check whether all children are flattenable AutomatableModel wrappers
+						bool allChildrenFlattenable = true;
+						for (QDomElement bc = body.firstChildElement(); !bc.isNull(); bc = bc.nextSiblingElement())
 						{
-							YAML::Node params(YAML::NodeType::Map);
-							const auto attrs = body.attributes();
-							QStringList keys;
-							for (int i = 0; i < attrs.count(); ++i) { keys.append(attrs.item(i).nodeName()); }
-							keys.sort();
-							for (const QString& k : keys)
+							if (!isFlattenableModelChild(bc, &automatedIds, &idToSemantic))
 							{
-								const QString v = body.attribute(k);
+								allChildrenFlattenable = false;
+								break;
+							}
+						}
+						// Simple flat attributes (or flattenable model children) -> clean `params:` map
+						if (allChildrenFlattenable)
+						{
+							std::map<QString, QString> mergedParams;
+							const auto attrs = body.attributes();
+							for (int i = 0; i < attrs.count(); ++i)
+							{
+								const QString k = attrs.item(i).nodeName();
+								mergedParams[k] = body.attribute(k);
+							}
+							for (QDomElement bc = body.firstChildElement(); !bc.isNull(); bc = bc.nextSiblingElement())
+							{
+								if (mergedParams.count(bc.tagName()) == 0)
+								{
+									mergedParams[bc.tagName()] = bc.attribute(QStringLiteral("value"));
+								}
+							}
+							YAML::Node params(YAML::NodeType::Map);
+							for (const auto& [k, v] : mergedParams)
+							{
 								if (v.size() > BlobThresholdChars)
 								{
 									const QString relBlob = QStringLiteral("blobs/%1_%2_%3.blob")
@@ -2361,7 +2978,8 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 						}
 						else
 						{
-							tNode["instrument_raw"] = xmlElementToYaml(body, projectDir, slug, blobCounter);
+							tNode["instrument_raw"] = xmlElementToYaml(body, projectDir, slug, blobCounter,
+								&automatedIds, &idToSemantic);
 						}
 					}
 				}
@@ -2369,24 +2987,26 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 				if (const QDomElement eldata = it.firstChildElement(QStringLiteral("eldata"));
 					!eldata.isNull() && !isDefaultEldata(eldata))
 				{
-					tNode["eldata"] = xmlElementToYaml(eldata, projectDir, slug + QStringLiteral("_el"), blobCounter);
+					tNode["eldata"] = xmlElementToYaml(eldata, projectDir, slug + QStringLiteral("_el"), blobCounter,
+						&automatedIds, &idToSemantic);
 				}
 				if (const QDomElement arp = it.firstChildElement(QStringLiteral("arpeggiator"));
-					!arp.isNull() && arp.attribute(QStringLiteral("arp-enabled"), QStringLiteral("0")) == QStringLiteral("1"))
+					!arp.isNull() && readModelAttrOrChild(arp, QStringLiteral("arp-enabled"), QStringLiteral("0")) == QStringLiteral("1"))
 				{
-					tNode["arpeggiator"] = xmlElementToYaml(arp, projectDir, slug + QStringLiteral("_arp"), blobCounter);
+					tNode["arpeggiator"] = xmlElementToYaml(arp, projectDir, slug + QStringLiteral("_arp"), blobCounter,
+						&automatedIds, &idToSemantic);
 				}
 				if (const QDomElement chord = it.firstChildElement(QStringLiteral("chordcreator"));
 					!chord.isNull()
-					&& chord.attribute(QStringLiteral("chord-enabled"), QStringLiteral("0")) == QStringLiteral("1"))
+					&& readModelAttrOrChild(chord, QStringLiteral("chord-enabled"), QStringLiteral("0")) == QStringLiteral("1"))
 				{
 					tNode["chordcreator"] = xmlElementToYaml(
-						chord, projectDir, slug + QStringLiteral("_chord"), blobCounter);
+						chord, projectDir, slug + QStringLiteral("_chord"), blobCounter, &automatedIds, &idToSemantic);
 				}
 				if (const QDomElement fx = it.firstChildElement(QStringLiteral("fxchain"));
 					!fx.isNull() && fx.attribute(QStringLiteral("numofeffects"), QStringLiteral("0")).toInt() > 0)
 				{
-					tNode["fx_chain"] = fxChainToYaml(fx, projectDir, slug, blobCounter, &automatedIds);
+					tNode["fx_chain"] = fxChainToYaml(fx, projectDir, slug, blobCounter, &automatedIds, &idToSemantic);
 				}
 			}
 		}
@@ -2395,13 +3015,13 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 			const QDomElement st = track.firstChildElement(QStringLiteral("sampletrack"));
 			if (!st.isNull())
 			{
-				tNode["vol"] = st.attribute(QStringLiteral("vol"), QStringLiteral("100")).toDouble();
-				tNode["pan"] = st.attribute(QStringLiteral("pan"), QStringLiteral("0")).toDouble();
-				tNode["mixer_channel"] = st.attribute(QStringLiteral("mixch"), QStringLiteral("0")).toInt();
+				tNode["vol"] = readModelAttrOrChild(st, QStringLiteral("vol"), QStringLiteral("100")).toDouble();
+				tNode["pan"] = readModelAttrOrChild(st, QStringLiteral("pan"), QStringLiteral("0")).toDouble();
+				tNode["mixer_channel"] = readModelAttrOrChild(st, QStringLiteral("mixch"), QStringLiteral("0")).toInt();
 				if (const QDomElement fx = st.firstChildElement(QStringLiteral("fxchain"));
 					!fx.isNull() && fx.attribute(QStringLiteral("numofeffects"), QStringLiteral("0")).toInt() > 0)
 				{
-					tNode["fx_chain"] = fxChainToYaml(fx, projectDir, slug, blobCounter, &automatedIds);
+					tNode["fx_chain"] = fxChainToYaml(fx, projectDir, slug, blobCounter, &automatedIds, &idToSemantic);
 				}
 			}
 		}
@@ -2453,10 +3073,10 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 	YAML::Node projectNode(YAML::NodeType::Map);
 	projectNode["format_version"] = 1;
 	projectNode["name"] = u8str(QFileInfo(projectDir).fileName());
-	projectNode["bpm"] = head.attribute(QStringLiteral("bpm"), QStringLiteral("120")).toDouble();
+	projectNode["bpm"] = readModelAttrOrChild(head, QStringLiteral("bpm"), QStringLiteral("120")).toDouble();
 	projectNode["time_signature"] = u8str(QStringLiteral("%1/%2").arg(sig.numerator()).arg(sig.denominator()));
-	projectNode["master_volume"] = head.attribute(QStringLiteral("mastervol"), QStringLiteral("100")).toDouble();
-	const int mp = head.attribute(QStringLiteral("masterpitch"), QStringLiteral("0")).toInt();
+	projectNode["master_volume"] = readModelAttrOrChild(head, QStringLiteral("mastervol"), QStringLiteral("100")).toDouble();
+	const int mp = readModelAttrOrChild(head, QStringLiteral("masterpitch"), QStringLiteral("0")).toInt();
 	if (mp != 0) { projectNode["master_pitch"] = mp; }
 	projectNode["tracks"] = trackOrder;
 
@@ -2910,6 +3530,312 @@ bool ProjectYamlFormat::applyGrooveToClipFile(const QString& clipFilePath, doubl
 
 	if (notesModifiedOut) { *notesModifiedOut = modified; }
 	return writeTextFileAtomic(clipFilePath, emitYaml(clip), errorOut);
+}
+
+namespace
+{
+
+std::map<QString, QString> extractElementParams(const QDomElement& saved)
+{
+	std::map<QString, QString> out;
+	const auto attrs = saved.attributes();
+	for (int i = 0; i < attrs.count(); ++i)
+	{
+		const QString k = attrs.item(i).nodeName();
+		out[k] = saved.attribute(k);
+	}
+	for (QDomElement c = saved.firstChildElement(); !c.isNull(); c = c.nextSiblingElement())
+	{
+		if (c.hasAttribute(QStringLiteral("value")) && c.firstChildElement().isNull())
+		{
+			const QString k = c.hasAttribute(QStringLiteral("nodename"))
+				? c.attribute(QStringLiteral("nodename"))
+				: c.tagName();
+			if (!k.isEmpty() && out.count(k) == 0)
+			{
+				out[k] = c.attribute(QStringLiteral("value"));
+			}
+		}
+	}
+	return out;
+}
+
+std::vector<std::pair<QString, AutomatableModel*>> probeChildModels(
+	SerializingObject* obj, QObject* modelRoot)
+{
+	std::vector<std::pair<QString, AutomatableModel*>> out;
+	if (!obj || !modelRoot) { return out; }
+
+	const QList<AutomatableModel*> models = modelRoot->findChildren<AutomatableModel*>();
+	if (models.isEmpty()) { return out; }
+
+	auto capture = [&]() -> std::map<QString, QString>
+	{
+		QDomDocument doc(QStringLiteral("probe"));
+		QDomElement root = doc.createElement(QStringLiteral("root"));
+		doc.appendChild(root);
+		const QDomElement saved = obj->saveState(doc, root);
+		return extractElementParams(saved);
+	};
+
+	const auto baseline = capture();
+	std::set<QString> seenKeys;
+	for (AutomatableModel* m : models)
+	{
+		if (!m) { continue; }
+		const float orig = m->value<float>();
+		const float minV = m->minValue<float>();
+		const float maxV = m->maxValue<float>();
+		const float stepV = std::max(m->step<float>(), 1e-4f);
+		float probe = orig;
+		if (std::fabs(maxV - orig) >= stepV * 0.5f) { probe = maxV; }
+		else if (std::fabs(minV - orig) >= stepV * 0.5f) { probe = minV; }
+		else { continue; }
+
+		m->setValue(probe);
+		const auto after = capture();
+		m->setValue(orig);
+
+		for (const auto& [k, v] : after)
+		{
+			const auto it = baseline.find(k);
+			if ((it == baseline.end() || it->second != v) && seenKeys.insert(k).second)
+			{
+				out.push_back({k, m});
+				break;
+			}
+		}
+	}
+	return out;
+}
+
+void pushTargetInfo(std::vector<AutomationTargetInfo>& out, const QString& path, AutomatableModel* m)
+{
+	if (!m) { return; }
+	AutomationTargetInfo info;
+	info.target = path;
+	info.label = m->displayName();
+	info.minVal = m->minValue<float>();
+	info.maxVal = m->maxValue<float>();
+	info.value = m->value<float>();
+	info.isLogarithmic = m->isScaleLogarithmic();
+	info.model = m;
+	out.push_back(std::move(info));
+}
+
+void appendFxChainTargets(std::vector<AutomationTargetInfo>& out, EffectChain* chain, const QString& basePrefix)
+{
+	if (!chain) { return; }
+	const auto& effects = chain->effects();
+	for (std::size_t idx = 0; idx < effects.size(); ++idx)
+	{
+		Effect* eff = effects[idx];
+		if (!eff) { continue; }
+		const QString fxPrefix = QStringLiteral("%1/fx/%2").arg(basePrefix).arg(idx);
+		pushTargetInfo(out, fxPrefix + QStringLiteral("/on"), eff->enabledModel());
+		pushTargetInfo(out, fxPrefix + QStringLiteral("/wet"), eff->wetDryModel());
+		if (EffectControls* ctrls = eff->controls())
+		{
+			for (const auto& [k, m] : probeChildModels(ctrls, ctrls))
+			{
+				pushTargetInfo(out, fxPrefix + QLatin1Char('/') + k, m);
+			}
+		}
+	}
+}
+
+} // namespace
+
+std::vector<AutomationTargetInfo> ProjectYamlFormat::listAutomationTargets(Song* song,
+	const QStringList& trackSlugs, const QString& filter)
+{
+	std::vector<AutomationTargetInfo> results;
+	if (!song) { return results; }
+
+	const QString flt = filter.trimmed().toLower();
+	auto matchesFilter = [&](const QString& section, const QString& slugOrIdx, const QString& altIdx = QString()) -> bool
+	{
+		if (flt.isEmpty()) { return true; }
+		if (flt == section) { return true; }
+		if (slugOrIdx.toLower() == flt || slugOrIdx.toLower().contains(flt)) { return true; }
+		if (!altIdx.isEmpty() && (altIdx.toLower() == flt || (section + QLatin1Char('/') + altIdx).toLower() == flt
+			|| (section + QLatin1Char(':') + altIdx).toLower() == flt))
+		{
+			return true;
+		}
+		if ((section + QLatin1Char('/') + slugOrIdx).toLower().startsWith(flt)) { return true; }
+		return false;
+	};
+
+	// 1. Project master targets
+	if (flt.isEmpty() || flt == QStringLiteral("project") || flt.startsWith(QStringLiteral("project/")))
+	{
+		pushTargetInfo(results, QStringLiteral("project/bpm"), &song->tempoModel());
+		pushTargetInfo(results, QStringLiteral("project/master_volume"), &song->masterVolumeModel());
+		pushTargetInfo(results, QStringLiteral("project/master_pitch"), &song->masterPitchModel());
+	}
+
+	// 2. Tracks
+	const auto& tracks = song->tracks();
+	for (std::size_t i = 0; i < tracks.size(); ++i)
+	{
+		Track* tr = tracks[i];
+		if (!tr || tr->type() == Track::Type::Automation) { continue; }
+		const QString slug = (static_cast<int>(i) < trackSlugs.size())
+			? trackSlugs[static_cast<int>(i)]
+			: QStringLiteral("%1_%2")
+				.arg(static_cast<int>(i + 1), 2, 10, QLatin1Char('0'))
+				.arg(MusicalNotation::slugify(tr->name(), QStringLiteral("track")));
+
+		if (!matchesFilter(QStringLiteral("tracks"), slug, MusicalNotation::slugify(tr->name())))
+		{
+			continue;
+		}
+
+		const QString tPrefix = QStringLiteral("tracks/") + slug;
+		if (auto* it = dynamic_cast<InstrumentTrack*>(tr))
+		{
+			pushTargetInfo(results, tPrefix + QStringLiteral("/vol"), it->volumeModel());
+			pushTargetInfo(results, tPrefix + QStringLiteral("/pan"), it->panningModel());
+			pushTargetInfo(results, tPrefix + QStringLiteral("/pitch"), it->pitchModel());
+			pushTargetInfo(results, tPrefix + QStringLiteral("/pitch_range"), it->pitchRangeModel());
+
+			if (Instrument* inst = it->instrument())
+			{
+				for (const auto& [k, m] : probeChildModels(inst, inst))
+				{
+					pushTargetInfo(results, tPrefix + QStringLiteral("/params/") + k, m);
+				}
+			}
+
+			if (InstrumentSoundShaping* ss = it->soundShaping())
+			{
+				pushTargetInfo(results, tPrefix + QStringLiteral("/eldata/fwet"), &ss->getFilterEnabledModel());
+				pushTargetInfo(results, tPrefix + QStringLiteral("/eldata/ftype"), &ss->getFilterModel());
+				pushTargetInfo(results, tPrefix + QStringLiteral("/eldata/fcut"), &ss->getFilterCutModel());
+				pushTargetInfo(results, tPrefix + QStringLiteral("/eldata/fres"), &ss->getFilterResModel());
+
+				const std::pair<const char*, EnvelopeAndLfoParameters*> envGroups[] = {
+					{"elvol", &ss->getVolumeParameters()},
+					{"elcut", &ss->getCutoffParameters()},
+					{"elres", &ss->getResonanceParameters()}
+				};
+				for (const auto& [envTag, envParams] : envGroups)
+				{
+					if (!envParams) { continue; }
+					for (const auto& [k, m] : probeChildModels(envParams, envParams))
+					{
+						pushTargetInfo(results,
+							QStringLiteral("%1/eldata/%2/%3").arg(tPrefix, QString::fromLatin1(envTag), k), m);
+					}
+				}
+			}
+
+			if (AudioBusHandle* bus = it->audioBusHandle())
+			{
+				appendFxChainTargets(results, bus->effects(), tPrefix);
+			}
+		}
+		else if (auto* st = dynamic_cast<SampleTrack*>(tr))
+		{
+			pushTargetInfo(results, tPrefix + QStringLiteral("/vol"), st->volumeModel());
+			pushTargetInfo(results, tPrefix + QStringLiteral("/pan"), st->panningModel());
+			if (AudioBusHandle* bus = st->audioBusHandle())
+			{
+				appendFxChainTargets(results, bus->effects(), tPrefix);
+			}
+		}
+	}
+
+	// 3. Mixer channels
+	if (Mixer* mixer = Engine::mixer())
+	{
+		for (int i = 0; i < static_cast<int>(mixer->numChannels()); ++i)
+		{
+			MixerChannel* ch = mixer->mixerChannel(i);
+			if (!ch) { continue; }
+			const QString slug = QStringLiteral("%1_%2")
+				.arg(i, 2, 10, QLatin1Char('0'))
+				.arg(MusicalNotation::slugify(ch->m_name, QStringLiteral("channel")));
+			if (!matchesFilter(QStringLiteral("mixer"), slug, QString::number(i)))
+			{
+				continue;
+			}
+			const QString chPrefix = QStringLiteral("mixer/") + slug;
+			pushTargetInfo(results, chPrefix + QStringLiteral("/volume"), &ch->m_volumeModel);
+			pushTargetInfo(results, chPrefix + QStringLiteral("/muted"), &ch->m_muteModel);
+			pushTargetInfo(results, chPrefix + QStringLiteral("/soloed"), &ch->m_soloModel);
+
+			for (const auto& send : ch->m_sends)
+			{
+				if (send && send->amount())
+				{
+					pushTargetInfo(results,
+						QStringLiteral("%1/sends/%2").arg(chPrefix).arg(send->receiverIndex()), send->amount());
+				}
+			}
+			appendFxChainTargets(results, &ch->m_fxChain, chPrefix);
+		}
+	}
+
+	return results;
+}
+
+AutomatableModel* ProjectYamlFormat::resolveAutomationTargetInSong(Song* song,
+	const QStringList& trackSlugs, const QString& semanticTarget)
+{
+	if (!song || semanticTarget.trimmed().isEmpty()) { return nullptr; }
+	const QString norm = semanticTarget.trimmed().toLower();
+	const auto all = listAutomationTargets(song, trackSlugs);
+	for (const auto& item : all)
+	{
+		if (item.target.toLower() == norm) { return item.model; }
+	}
+
+	// Also allow numeric mixer index alias (e.g. mixer/1/volume -> mixer/01_synths/volume)
+	// and legacy aliases (mastervol, masterpitch, pitchrange, /amount suffix on sends)
+	QString rewritten = norm;
+	if (rewritten == QStringLiteral("project/mastervol")) { rewritten = QStringLiteral("project/master_volume"); }
+	if (rewritten == QStringLiteral("project/masterpitch")) { rewritten = QStringLiteral("project/master_pitch"); }
+	if (rewritten.endsWith(QStringLiteral("/pitchrange")))
+	{
+		rewritten = rewritten.left(rewritten.size() - 10) + QStringLiteral("pitch_range");
+	}
+	if (rewritten.startsWith(QStringLiteral("mixer/")) && rewritten.endsWith(QStringLiteral("/amount")))
+	{
+		rewritten.chop(7);
+	}
+	if (rewritten.startsWith(QStringLiteral("mixer/")))
+	{
+		const QStringList parts = rewritten.split(QLatin1Char('/'));
+		if (parts.size() >= 3)
+		{
+			bool okNum = false;
+			const int idx = parts[1].toInt(&okNum);
+			if (okNum && Engine::mixer() && idx >= 0 && idx < static_cast<int>(Engine::mixer()->numChannels()))
+			{
+				if (MixerChannel* ch = Engine::mixer()->mixerChannel(idx))
+				{
+					const QString slug = QStringLiteral("%1_%2")
+						.arg(idx, 2, 10, QLatin1Char('0'))
+						.arg(MusicalNotation::slugify(ch->m_name, QStringLiteral("channel")));
+					QStringList rebuilt = parts;
+					rebuilt[1] = slug.toLower();
+					if (rebuilt[2] == QStringLiteral("vol")) { rebuilt[2] = QStringLiteral("volume"); }
+					rewritten = rebuilt.join(QLatin1Char('/'));
+				}
+			}
+		}
+	}
+
+	if (rewritten != norm)
+	{
+		for (const auto& item : all)
+		{
+			if (item.target.toLower() == rewritten) { return item.model; }
+		}
+	}
+	return nullptr;
 }
 
 } // namespace lmms

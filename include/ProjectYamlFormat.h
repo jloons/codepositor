@@ -45,6 +45,9 @@ class Node;
 namespace lmms
 {
 
+class AutomatableModel;
+class Song;
+
 struct YamlDiagnostic
 {
 	enum class Severity
@@ -97,6 +100,17 @@ struct MixerChannelSummary
 	float volume = 1.0f;
 	bool muted = false;
 	QStringList effects;
+};
+
+struct AutomationTargetInfo
+{
+	QString target;
+	QString label;
+	float minVal = 0.0f;
+	float maxVal = 1.0f;
+	float value = 0.0f;
+	bool isLogarithmic = false;
+	AutomatableModel* model = nullptr;
 };
 
 struct ProjectSummary
@@ -202,6 +216,14 @@ public:
 
 	//! Return the full bundled/default SKILL.md agent guide text
 	static QString defaultAgentSkillText();
+
+	//! List all automatable semantic targets in a loaded Song (optionally filtered by track slug or mixer index/slug)
+	static std::vector<AutomationTargetInfo> listAutomationTargets(Song* song,
+		const QStringList& trackSlugs = QStringList(), const QString& filter = QString());
+
+	//! Resolve a canonical semantic automation target path to a live AutomatableModel* in a loaded Song
+	static AutomatableModel* resolveAutomationTargetInSong(Song* song,
+		const QStringList& trackSlugs, const QString& semanticTarget);
 };
 
 } // namespace lmms

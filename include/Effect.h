@@ -128,6 +128,16 @@ public:
 		return &m_autoQuitModel;
 	}
 
+	inline BoolModel* enabledModel()
+	{
+		return &m_enabledModel;
+	}
+
+	inline FloatModel* wetDryModel()
+	{
+		return &m_wetDryModel;
+	}
+
 	bool autoQuitEnabled() const
 	{
 		return m_autoQuitEnabled;
