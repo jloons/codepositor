@@ -216,6 +216,68 @@ private slots:
 		QVERIFY(sawCycle);
 		QVERIFY(sawMissing);
 	}
+
+	void logarithmicChildFlatteningAndAutoJoId()
+	{
+		using namespace lmms;
+
+		QTemporaryDir tmp;
+		QVERIFY(tmp.isValid());
+		const QString projDir = tmp.filePath("log-models");
+		QVERIFY(ProjectYamlFormat::scaffoldProject(projDir, QStringLiteral("LogModels")));
+
+		// Write mixer channel using child nodes without explicit id:
+		QFile mf(QDir(projDir).filePath("mixer/00_master.yaml"));
+		QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Text));
+		mf.write(
+			"index: 0\n"
+			"name: Master\n"
+			"volume: 1.0\n"
+			"fx_chain:\n"
+			"  enabled: true\n"
+			"  effects:\n"
+			"    - name: compressor\n"
+			"      on: true\n"
+			"      wet: 1.0\n"
+			"      controls:\n"
+			"        - tag: CompressorControls\n"
+			"          attrs: {mix: 100}\n"
+			"          children:\n"
+			"            - tag: threshold\n"
+			"              attrs: {value: -16, scale_type: log}\n"
+			"            - tag: ratio\n"
+			"              attrs: {value: 3.5, scale_type: log}\n");
+		mf.close();
+
+		const YamlCompileResult compiled = ProjectYamlFormat::compileProject(projDir, false);
+		QVERIFY2(compiled.ok, qPrintable(compiled.diagnostics.empty() ? "" : compiled.diagnostics[0].message));
+
+		// Verify auto-assigned distinct non-zero JO-IDs
+		QDomDocument doc;
+		QVERIFY(doc.setContent(compiled.compiledXml));
+		const QDomNodeList threshNodes = doc.elementsByTagName(QStringLiteral("threshold"));
+		const QDomNodeList ratioNodes = doc.elementsByTagName(QStringLiteral("ratio"));
+		QCOMPARE(threshNodes.count(), 1);
+		QCOMPARE(ratioNodes.count(), 1);
+		const int tid = threshNodes.at(0).toElement().attribute(QStringLiteral("id")).toInt();
+		const int rid = ratioNodes.at(0).toElement().attribute(QStringLiteral("id")).toInt();
+		QVERIFY(tid > 0);
+		QVERIFY(rid > 0);
+		QVERIFY(tid != rid);
+
+		// Decompile back to YAML -> non-automated log child models should flatten into attrs:
+		const QString roundTripDir = tmp.filePath("log-models-rt");
+		DataFile df(compiled.compiledXml);
+		QString err;
+		QVERIFY2(ProjectYamlFormat::writeProjectFromDataFile(df, roundTripDir, &err, false), qPrintable(err));
+
+		QFile rtMixer(QDir(roundTripDir).filePath("mixer/00_master.yaml"));
+		QVERIFY(rtMixer.open(QIODevice::ReadOnly | QIODevice::Text));
+		const QString rtText = QString::fromUtf8(rtMixer.readAll());
+		QVERIFY(rtText.contains(QStringLiteral("threshold: -16")));
+		QVERIFY(rtText.contains(QStringLiteral("ratio: 3.5")));
+		QVERIFY(!rtText.contains(QStringLiteral("scale_type")));
+	}
 };
 
 QTEST_GUILESS_MAIN(ProjectYamlFormatTest)

@@ -257,7 +257,14 @@ void AutomatableModel::loadSettings( const QDomElement& element, const QString& 
 	if( node.isElement() )
 	{
 		QDomElement nodeElement = node.toElement();
-		changeID( nodeElement.attribute( "id" ).toInt() );
+		if( nodeElement.hasAttribute( "id" ) )
+		{
+			const jo_id_t parsedId = nodeElement.attribute( "id" ).toInt();
+			if( parsedId != 0 )
+			{
+				changeID( parsedId );
+			}
+		}
 		setValue( LocaleHelper::toFloat( nodeElement.attribute( "value" ) ) );
 		if( nodeElement.hasAttribute( "scale_type" ) )
 		{
@@ -273,9 +280,8 @@ void AutomatableModel::loadSettings( const QDomElement& element, const QString& 
 	}
 	else
 	{
-
-		setScaleType( ScaleType::Linear );
-
+		// Preserve the model's existing scale type (e.g. Logarithmic on Compressor/Eq controls)
+		// when loaded from a flat XML attribute with no explicit scale_type override.
 		if( element.hasAttribute( name ) )
 			// attribute => read the element's value from the attribute list
 		{

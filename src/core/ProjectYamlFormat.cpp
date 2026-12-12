@@ -206,25 +206,82 @@ int trackTypeFromString(const QString& typeStr)
 	return -1;
 }
 
+//! Check if a child element is a plain non-automated logarithmic AutomatableModel wrapper
+//! (e.g., <threshold id="123" value="-16" scale_type="log"/>) that can be represented cleanly as a flat YAML attr.
+bool isFlattenableLogModelChild(const QDomElement& child, const std::set<QString>* automatedIds)
+{
+	if (!child.firstChildElement().isNull() || !child.text().trimmed().isEmpty()) { return false; }
+	if (!child.hasAttribute(QStringLiteral("value"))) { return false; }
+	if (child.attribute(QStringLiteral("scale_type")) != QStringLiteral("log")) { return false; }
+	if (child.hasAttribute(QStringLiteral("nodename")) || child.tagName() == QStringLiteral("automatablemodel"))
+	{
+		return false;
+	}
+	if (automatedIds && child.hasAttribute(QStringLiteral("id"))
+		&& automatedIds->count(child.attribute(QStringLiteral("id"))) > 0)
+	{
+		return false;
+	}
+	const auto attrs = child.attributes();
+	for (int i = 0; i < attrs.count(); ++i)
+	{
+		const QString an = attrs.item(i).nodeName();
+		if (an != QStringLiteral("id") && an != QStringLiteral("value") && an != QStringLiteral("scale_type"))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
 //! Convert generic XML element (e.g., plugin settings, FX effect, eldata) to compact YAML, extracting large blobs
 YAML::Node xmlElementToYaml(const QDomElement& elem, const QString& projectDir, const QString& blobPrefix,
-	int& blobCounter)
+	int& blobCounter, const std::set<QString>* automatedIds = nullptr)
 {
 	YAML::Node node(YAML::NodeType::Map);
 
-	// Attributes sorted deterministically
+	// Attributes sorted deterministically (including flattened non-automated logarithmic child models)
+	std::map<QString, QString> mergedAttrs;
 	const auto attrs = elem.attributes();
-	QStringList attrNames;
 	for (int i = 0; i < attrs.count(); ++i)
 	{
-		attrNames.append(attrs.item(i).nodeName());
+		const QString name = attrs.item(i).nodeName();
+		mergedAttrs[name] = elem.attribute(name);
 	}
-	attrNames.sort();
+
+	// Child elements
+	YAML::Node children(YAML::NodeType::Sequence);
+	for (QDomElement child = elem.firstChildElement(); !child.isNull(); child = child.nextSiblingElement())
+	{
+		if (isFlattenableLogModelChild(child, automatedIds) && mergedAttrs.count(child.tagName()) == 0)
+		{
+			mergedAttrs[child.tagName()] = child.attribute(QStringLiteral("value"));
+			continue;
+		}
+
+		// Extract huge opaque XML subtrees (like ZynAddSubFX-data) into blobs/*.xml
+		if (child.tagName() == QStringLiteral("ZynAddSubFX-data"))
+		{
+			QString xmlBuf;
+			QTextStream ts(&xmlBuf);
+			child.save(ts, 2);
+			const QString relBlob = QStringLiteral("blobs/%1_zyn_%2.xml").arg(blobPrefix).arg(++blobCounter);
+			writeTextFileAtomic(QDir(projectDir).filePath(relBlob), xmlBuf);
+			YAML::Node childObj(YAML::NodeType::Map);
+			childObj["tag"] = u8str(child.tagName());
+			childObj["xml_blob"] = u8str(relBlob);
+			children.push_back(childObj);
+			continue;
+		}
+
+		YAML::Node childObj = xmlElementToYaml(child, projectDir, blobPrefix, blobCounter, automatedIds);
+		childObj["tag"] = u8str(child.tagName());
+		children.push_back(childObj);
+	}
 
 	YAML::Node attrNode(YAML::NodeType::Map);
-	for (const QString& name : attrNames)
+	for (const auto& [name, val] : mergedAttrs)
 	{
-		const QString val = elem.attribute(name);
 		if (val.size() > BlobThresholdChars)
 		{
 			const QString relBlob = QStringLiteral("blobs/%1_%2_%3.blob")
@@ -243,30 +300,6 @@ YAML::Node xmlElementToYaml(const QDomElement& elem, const QString& projectDir, 
 	if (attrNode.size() > 0)
 	{
 		node["attrs"] = attrNode;
-	}
-
-	// Child elements
-	YAML::Node children(YAML::NodeType::Sequence);
-	for (QDomElement child = elem.firstChildElement(); !child.isNull(); child = child.nextSiblingElement())
-	{
-		// Extract huge opaque XML subtrees (like ZynAddSubFX-data) into blobs/*.xml
-		if (child.tagName() == QStringLiteral("ZynAddSubFX-data"))
-		{
-			QString xmlBuf;
-			QTextStream ts(&xmlBuf);
-			child.save(ts, 2);
-			const QString relBlob = QStringLiteral("blobs/%1_zyn_%2.xml").arg(blobPrefix).arg(++blobCounter);
-			writeTextFileAtomic(QDir(projectDir).filePath(relBlob), xmlBuf);
-			YAML::Node childObj(YAML::NodeType::Map);
-			childObj["tag"] = u8str(child.tagName());
-			childObj["xml_blob"] = u8str(relBlob);
-			children.push_back(childObj);
-			continue;
-		}
-
-		YAML::Node childObj = xmlElementToYaml(child, projectDir, blobPrefix, blobCounter);
-		childObj["tag"] = u8str(child.tagName());
-		children.push_back(childObj);
 	}
 	if (children.size() > 0)
 	{
@@ -358,7 +391,7 @@ void yamlToXmlElement(const YAML::Node& node, const QString& projectRoot, const 
 
 //! Serialize an <fxchain> element into a readable YAML list of effects
 YAML::Node fxChainToYaml(const QDomElement& fxChainElem, const QString& projectDir, const QString& blobPrefix,
-	int& blobCounter)
+	int& blobCounter, const std::set<QString>* automatedIds = nullptr)
 {
 	YAML::Node fxNode(YAML::NodeType::Map);
 	fxNode["enabled"] = (fxChainElem.attribute(QStringLiteral("enabled"), QStringLiteral("0")) == QStringLiteral("1"));
@@ -394,7 +427,8 @@ YAML::Node fxChainToYaml(const QDomElement& fxChainElem, const QString& projectD
 		for (QDomElement c = eff.firstChildElement(); !c.isNull(); c = c.nextSiblingElement())
 		{
 			if (c.tagName() == QStringLiteral("key")) { continue; }
-			YAML::Node cYaml = xmlElementToYaml(c, projectDir, blobPrefix + QStringLiteral("_fx"), blobCounter);
+			YAML::Node cYaml = xmlElementToYaml(c, projectDir, blobPrefix + QStringLiteral("_fx"), blobCounter,
+				automatedIds);
 			cYaml["tag"] = u8str(c.tagName());
 			controls.push_back(cYaml);
 		}
@@ -1929,6 +1963,56 @@ YamlCompileResult ProjectYamlFormat::compileProject(const QString& projectPath, 
 		}
 	}
 
+	// Auto-assign unique JO-IDs to any AutomatableModel child elements missing a non-zero id
+	// (e.g., manually authored children: [{tag: threshold, attrs: {value: -16}}])
+	{
+		std::set<jo_id_t> usedIds;
+		std::function<void(const QDomElement&)> collectUsedIds = [&](const QDomElement& el)
+		{
+			if (el.hasAttribute(QStringLiteral("id")))
+			{
+				const jo_id_t idVal = el.attribute(QStringLiteral("id")).toInt();
+				if (idVal > 0) { usedIds.insert(idVal); }
+			}
+			for (QDomElement c = el.firstChildElement(); !c.isNull(); c = c.nextSiblingElement())
+			{
+				collectUsedIds(c);
+			}
+		};
+		collectUsedIds(content);
+
+		jo_id_t autoId = 50000;
+		auto allocAutoId = [&]() -> jo_id_t
+		{
+			while (usedIds.count(autoId) > 0) { ++autoId; }
+			usedIds.insert(autoId);
+			return autoId++;
+		};
+
+		std::function<void(QDomElement&)> ensureChildModelIds = [&](QDomElement& el)
+		{
+			for (QDomElement c = el.firstChildElement(); !c.isNull(); c = c.nextSiblingElement())
+			{
+				const QString tag = c.tagName();
+				if (c.firstChildElement().isNull() && c.hasAttribute(QStringLiteral("value"))
+					&& tag != QStringLiteral("time") && tag != QStringLiteral("attribute")
+					&& tag != QStringLiteral("object"))
+				{
+					const jo_id_t curId = c.attribute(QStringLiteral("id"), QStringLiteral("0")).toInt();
+					if (curId == 0)
+					{
+						c.setAttribute(QStringLiteral("id"), allocAutoId());
+					}
+				}
+				else
+				{
+					ensureChildModelIds(c);
+				}
+			}
+		};
+		ensureChildModelIds(content);
+	}
+
 	// Stage 2 Link: resolve semantic automation targets to deterministic jo_id_t IDs
 	std::map<QString, jo_id_t> semanticToId;
 	jo_id_t nextId = 10000;
@@ -2099,6 +2183,16 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 	std::map<QString, QString> idToSemantic;
 	collectSemanticIds(song, QString(), idToSemantic);
 
+	std::set<QString> automatedIds;
+	{
+		const QDomNodeList objs = dataFile.elementsByTagName(QStringLiteral("object"));
+		for (int i = 0; i < objs.count(); ++i)
+		{
+			const QString oid = objs.at(i).toElement().attribute(QStringLiteral("id"));
+			if (!oid.isEmpty()) { automatedIds.insert(oid); }
+		}
+	}
+
 	int blobCounter = 0;
 
 	// 1. Write mixer channels
@@ -2136,7 +2230,7 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 			{
 				if (fx.attribute(QStringLiteral("numofeffects"), QStringLiteral("0")).toInt() > 0)
 				{
-					chNode["fx_chain"] = fxChainToYaml(fx, projectDir, slug, blobCounter);
+					chNode["fx_chain"] = fxChainToYaml(fx, projectDir, slug, blobCounter, &automatedIds);
 				}
 			}
 
@@ -2292,7 +2386,7 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 				if (const QDomElement fx = it.firstChildElement(QStringLiteral("fxchain"));
 					!fx.isNull() && fx.attribute(QStringLiteral("numofeffects"), QStringLiteral("0")).toInt() > 0)
 				{
-					tNode["fx_chain"] = fxChainToYaml(fx, projectDir, slug, blobCounter);
+					tNode["fx_chain"] = fxChainToYaml(fx, projectDir, slug, blobCounter, &automatedIds);
 				}
 			}
 		}
@@ -2307,7 +2401,7 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 				if (const QDomElement fx = st.firstChildElement(QStringLiteral("fxchain"));
 					!fx.isNull() && fx.attribute(QStringLiteral("numofeffects"), QStringLiteral("0")).toInt() > 0)
 				{
-					tNode["fx_chain"] = fxChainToYaml(fx, projectDir, slug, blobCounter);
+					tNode["fx_chain"] = fxChainToYaml(fx, projectDir, slug, blobCounter, &automatedIds);
 				}
 			}
 		}

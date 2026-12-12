@@ -218,30 +218,50 @@ QStringList knownEnumForParam(const QString& pluginName, const QString& paramKey
 	return {};
 }
 
-//! Probe a SerializingObject's AutomatableModel children to discover exact XML/YAML attribute key names
+//! Extract all serialized parameter (key -> value) from a saved QDomElement,
+//! including both direct XML attributes and child AutomatableModel elements (e.g. logarithmic models).
+std::map<QString, QString> extractSavedParams(const QDomElement& saved)
+{
+	std::map<QString, QString> params;
+	const auto attrs = saved.attributes();
+	for (int i = 0; i < attrs.count(); ++i)
+	{
+		const QString k = attrs.item(i).nodeName();
+		params[k] = saved.attribute(k);
+	}
+	for (QDomElement child = saved.firstChildElement(); !child.isNull(); child = child.nextSiblingElement())
+	{
+		if (child.hasAttribute(QStringLiteral("value")) && child.firstChildElement().isNull())
+		{
+			const QString key = child.hasAttribute(QStringLiteral("nodename"))
+				? child.attribute(QStringLiteral("nodename"))
+				: child.tagName();
+			if (!key.isEmpty() && params.count(key) == 0)
+			{
+				params[key] = child.attribute(QStringLiteral("value"));
+			}
+		}
+	}
+	return params;
+}
+
+//! Probe a SerializingObject's AutomatableModel children to discover exact XML/YAML parameter key names
 std::map<const AutomatableModel*, QString> probeModelParamKeys(
 	SerializingObject* obj, const QList<AutomatableModel*>& models)
 {
 	std::map<const AutomatableModel*, QString> result;
 	if (!obj || models.isEmpty()) { return result; }
 
-	auto captureAttrs = [&]() -> std::map<QString, QString>
+	auto captureParams = [&]() -> std::map<QString, QString>
 	{
 		QDomDocument doc(QStringLiteral("probe"));
 		QDomElement root = doc.createElement(QStringLiteral("root"));
 		doc.appendChild(root);
 		const QDomElement saved = obj->saveState(doc, root);
-		std::map<QString, QString> m;
-		const auto attrs = saved.attributes();
-		for (int i = 0; i < attrs.count(); ++i)
-		{
-			const QString k = attrs.item(i).nodeName();
-			m[k] = saved.attribute(k);
-		}
-		return m;
+		return extractSavedParams(saved);
 	};
 
-	const auto baseline = captureAttrs();
+	const auto baseline = captureParams();
 	for (AutomatableModel* m : models)
 	{
 		if (!m) { continue; }
@@ -255,7 +275,7 @@ std::map<const AutomatableModel*, QString> probeModelParamKeys(
 		else { continue; }
 
 		m->setValue(probe);
-		const auto after = captureAttrs();
+		const auto after = captureParams();
 		m->setValue(orig);
 
 		for (const auto& [k, v] : after)
@@ -663,10 +683,9 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 				QDomElement root = doc.createElement(QStringLiteral("root"));
 				doc.appendChild(root);
 				const QDomElement saved = inst->saveState(doc, root);
-				const auto attrs = saved.attributes();
-				for (int i = 0; i < attrs.count(); ++i)
+				for (const auto& [k, _] : extractSavedParams(saved))
 				{
-					keys.insert(attrs.item(i).nodeName());
+					keys.insert(k);
 				}
 			}
 		}
@@ -701,10 +720,9 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 			QDomElement root = doc.createElement(QStringLiteral("root"));
 			doc.appendChild(root);
 			const QDomElement saved = ctrls->saveState(doc, root);
-			const auto attrs = saved.attributes();
-			for (int i = 0; i < attrs.count(); ++i)
+			for (const auto& [k, _] : extractSavedParams(saved))
 			{
-				keys.insert(attrs.item(i).nodeName());
+				keys.insert(k);
 			}
 		}
 		delete eff;
@@ -753,6 +771,28 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 								const QString hint = findCaseInsensitiveMatch(k, validAttrs);
 								const auto mark = kv.first.Mark();
 								QString msg = QStringLiteral("Unknown control attribute '%1' for effect '%2'")
+									.arg(k, effName);
+								if (!hint.isEmpty()) { msg += QStringLiteral(" (did you mean '%1'?)").arg(hint); }
+								diagnostics.push_back(YamlDiagnostic{YamlDiagnostic::Severity::Error, filePath,
+									mark.line >= 0 ? mark.line + 1 : 0, mark.column >= 0 ? mark.column + 1 : 0, msg});
+							}
+						}
+					}
+					if (const YAML::Node children = cNode["children"]; children && children.IsSequence() && !validAttrs.empty())
+					{
+						for (const auto& ch : children)
+						{
+							if (!ch.IsMap() || !ch["tag"]) { continue; }
+							const QString k = QString::fromStdString(ch["tag"].as<std::string>(""));
+							if (k == QStringLiteral("automatablemodel") || k == QStringLiteral("connection"))
+							{
+								continue;
+							}
+							if (validAttrs.count(k) == 0)
+							{
+								const QString hint = findCaseInsensitiveMatch(k, validAttrs);
+								const auto mark = ch["tag"].Mark();
+								QString msg = QStringLiteral("Unknown control child '%1' for effect '%2'")
 									.arg(k, effName);
 								if (!hint.isEmpty()) { msg += QStringLiteral(" (did you mean '%1'?)").arg(hint); }
 								diagnostics.push_back(YamlDiagnostic{YamlDiagnostic::Severity::Error, filePath,
@@ -1877,14 +1917,10 @@ int CodepositorCli::cmdDescribePlugin(const QStringList& rawArgs)
 		const QDomElement saved = serialObj->saveState(doc, root);
 		outControlsTag = saved.tagName();
 
-		const auto attrs = saved.attributes();
+		const auto savedParams = extractSavedParams(saved);
 		YAML::Node defaults(YAML::NodeType::Map);
-		QStringList attrKeys;
-		for (int i = 0; i < attrs.count(); ++i) { attrKeys.append(attrs.item(i).nodeName()); }
-		attrKeys.sort();
-		for (const QString& k : attrKeys)
+		for (const auto& [k, rawVal] : savedParams)
 		{
-			const QString rawVal = saved.attribute(k);
 			outDefaultMap[k] = rawVal;
 			defaults[toStd(k)] = toStd(formatParamValue(rawVal, fullBlobs));
 		}
@@ -1908,6 +1944,7 @@ int CodepositorCli::cmdDescribePlugin(const QStringList& rawArgs)
 			mn["max"] = m->maxValue<float>();
 			mn["step"] = m->step<float>();
 			mn["default"] = m->initValue<float>();
+			if (m->isScaleLogarithmic()) { mn["scale"] = "log"; }
 
 			if (auto* cb = dynamic_cast<ComboBoxModel*>(m))
 			{

@@ -23,6 +23,7 @@
  */
 
 
+#include <QDomDocument>
 #include <QtTest>
 #include "AutomatableModel.h"
 #include "ComboBoxModel.h"
@@ -115,6 +116,34 @@ private slots: // tests
 		QVERIFY(m2.value() == m3.value());
 		QVERIFY(!m3.value());
 		QVERIFY(m1.countLinks() == 2);
+	}
+
+	void LogarithmicScalePreservedOnFlatAttr()
+	{
+		using namespace lmms;
+
+		FloatModel logModel(-8.0f, -60.0f, 0.0f, 0.1f, nullptr, QStringLiteral("Threshold"));
+		logModel.setScaleLogarithmic(true);
+		QVERIFY(logModel.isScaleLogarithmic());
+
+		QDomDocument doc;
+		QDomElement el = doc.createElement(QStringLiteral("CompressorControls"));
+		el.setAttribute(QStringLiteral("threshold"), QStringLiteral("-16.5"));
+		logModel.loadSettings(el, QStringLiteral("threshold"));
+
+		QCOMPARE(logModel.value(), -16.5f);
+		QVERIFY(logModel.isScaleLogarithmic());
+
+		// Also verify child element without id keeps a valid non-zero JO-ID
+		const jo_id_t origId = logModel.id();
+		QDomElement el2 = doc.createElement(QStringLiteral("CompressorControls"));
+		QDomElement child = doc.createElement(QStringLiteral("threshold"));
+		child.setAttribute(QStringLiteral("value"), QStringLiteral("-24.0"));
+		el2.appendChild(child);
+		logModel.loadSettings(el2, QStringLiteral("threshold"));
+		QCOMPARE(logModel.value(), -24.0f);
+		QVERIFY(logModel.id() != 0);
+		QCOMPARE(logModel.id(), origId);
 	}
 };
 
