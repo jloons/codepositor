@@ -59,6 +59,7 @@ namespace
 {
 
 constexpr int DebounceMs = 200;
+constexpr int AutoSaveDebounceMs = 400;
 
 QString trackSlugForTrack(const Track* track, int oneBasedIndex)
 {
@@ -77,7 +78,7 @@ ProjectSyncManager::ProjectSyncManager(Song* song, QObject* parent)
 	connect(&m_externalDebounce, &QTimer::timeout, this, &ProjectSyncManager::processPendingExternalChanges);
 
 	m_autoSaveDebounce.setSingleShot(true);
-	m_autoSaveDebounce.setInterval(DebounceMs);
+	m_autoSaveDebounce.setInterval(AutoSaveDebounceMs);
 	connect(&m_autoSaveDebounce, &QTimer::timeout, this, &ProjectSyncManager::performAutoSave);
 
 	connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, &ProjectSyncManager::onWatchedFileChanged);
@@ -92,6 +93,7 @@ void ProjectSyncManager::startWatching(const QString& projectDir)
 	m_projectRoot = ProjectYamlFormat::resolveProjectRoot(projectDir);
 	registerWatchPathsRecursive(m_projectRoot);
 	snapshotDiskHashes();
+	captureBaselineFromSong();
 }
 
 void ProjectSyncManager::stopWatching()
@@ -102,6 +104,7 @@ void ProjectSyncManager::stopWatching()
 	if (!m_watcher.directories().isEmpty()) { m_watcher.removePaths(m_watcher.directories()); }
 	m_projectRoot.clear();
 	m_knownHashes.clear();
+	m_baselineFiles.clear();
 	m_pendingExternalFiles.clear();
 	m_pendingDirRescan = false;
 	m_hasPendingLocalEdit = false;
@@ -169,6 +172,72 @@ void ProjectSyncManager::notifyLocalEdit()
 	m_autoSaveDebounce.start();
 }
 
+void ProjectSyncManager::captureBaselineFromSong()
+{
+	if (!m_song || m_projectRoot.isEmpty()) { return; }
+	DataFile df(DataFile::Type::SongProject);
+	m_song->tempoModel().saveSettings(df, df.head(), QStringLiteral("bpm"));
+	m_song->getTimeSigModel().saveSettings(df, df.head(), QStringLiteral("timesig"));
+	m_song->masterVolumeModel().saveSettings(df, df.head(), QStringLiteral("mastervol"));
+	m_song->masterPitchModel().saveSettings(df, df.head(), QStringLiteral("masterpitch"));
+	m_song->saveState(df, df.content());
+	if (Mixer* mixer = Engine::mixer())
+	{
+		mixer->saveState(df, df.content());
+	}
+	ProjectYamlFormat::serializeDataFileToVirtualFiles(df, m_projectRoot, m_baselineFiles);
+}
+
+void ProjectSyncManager::refreshBaselineFromDataFile(const DataFile& dataFile)
+{
+	if (m_projectRoot.isEmpty()) { return; }
+	ProjectYamlFormat::serializeDataFileToVirtualFiles(dataFile, m_projectRoot, m_baselineFiles);
+}
+
+bool ProjectSyncManager::writeIncrementalFromDataFile(const DataFile& dataFile,
+	QStringList* outWritten, QStringList* outRemoved)
+{
+	if (m_projectRoot.isEmpty()) { return false; }
+
+	const bool prevWriting = m_writingToDisk;
+	m_writingToDisk = true;
+
+	QStringList written;
+	QStringList removed;
+	const bool ok = ProjectYamlFormat::writeProjectIncremental(
+		dataFile, m_projectRoot, m_baselineFiles, &written, &removed, nullptr, true);
+
+	if (ok)
+	{
+		const QDir rootDir(m_projectRoot);
+		for (const QString& rel : written)
+		{
+			const QString abs = rootDir.filePath(rel);
+			m_knownHashes[abs] = hashFile(abs);
+			if (QFileInfo::exists(abs) && !isIgnoredPath(abs) && !m_watcher.files().contains(abs))
+			{
+				m_watcher.addPath(abs);
+			}
+			const QString parentDir = QFileInfo(abs).absolutePath();
+			if (QDir(parentDir).exists() && !isIgnoredPath(parentDir) && !m_watcher.directories().contains(parentDir))
+			{
+				m_watcher.addPath(parentDir);
+			}
+		}
+		for (const QString& rel : removed)
+		{
+			const QString abs = rootDir.filePath(rel);
+			m_knownHashes.erase(abs);
+			if (m_watcher.files().contains(abs)) { m_watcher.removePath(abs); }
+		}
+	}
+
+	m_writingToDisk = prevWriting;
+	if (outWritten) { *outWritten = written; }
+	if (outRemoved) { *outRemoved = removed; }
+	return ok;
+}
+
 void ProjectSyncManager::performAutoSave()
 {
 	if (!isWatching() || !m_song || m_applyingExternal || !m_hasPendingLocalEdit) { return; }
@@ -177,8 +246,6 @@ void ProjectSyncManager::performAutoSave()
 	m_hasPendingLocalEdit = false;
 
 	m_song->saveProjectFile(m_projectRoot, false);
-	snapshotDiskHashes();
-	registerWatchPathsRecursive(m_projectRoot);
 
 	m_writingToDisk = false;
 }
@@ -557,6 +624,47 @@ bool ProjectSyncManager::reconcileMixerChannel(const QString& channelFile)
 		{
 			ch->m_fxChain.restoreState(fx);
 		}
+
+		// Reconcile mixer sends (Master channel 0 cannot have outgoing sends)
+		if (num > 0)
+		{
+			std::map<int, float> desiredSends;
+			for (QDomElement s = chEl.firstChildElement(QStringLiteral("send"));
+				!s.isNull();
+				s = s.nextSiblingElement(QStringLiteral("send")))
+			{
+				const int dst = s.attribute(QStringLiteral("channel"), QStringLiteral("0")).toInt();
+				const float amt = s.attribute(QStringLiteral("amount"), QStringLiteral("1.0")).toFloat();
+				if (dst != num && dst >= 0) { desiredSends[dst] = amt; }
+			}
+			for (const auto& [dst, _] : desiredSends)
+			{
+				while (static_cast<int>(mixer->numChannels()) <= dst) { mixer->createChannel(); }
+			}
+			std::vector<MixerRoute*> toRemove;
+			for (MixerRoute* route : ch->m_sends)
+			{
+				if (route && desiredSends.count(route->receiverIndex()) == 0)
+				{
+					toRemove.push_back(route);
+				}
+			}
+			for (MixerRoute* route : toRemove)
+			{
+				mixer->deleteChannelSend(route);
+			}
+			for (const auto& [dst, amt] : desiredSends)
+			{
+				if (auto* existingModel = mixer->channelSendModel(num, dst))
+				{
+					existingModel->setValue(amt);
+				}
+				else if (!mixer->isInfiniteLoop(num, dst))
+				{
+					mixer->createChannelSend(num, dst, amt);
+				}
+			}
+		}
 	}
 
 	if (auto* gui = gui::getGUI(); gui && gui->mixerView())
@@ -690,6 +798,10 @@ bool ProjectSyncManager::reconcileFromDisk(const QStringList& changedFiles)
 	Engine::audioEngine()->doneChangeInModel();
 	Engine::projectJournal()->setJournalling(true);
 	snapshotDiskHashes();
+	if (anyApplied)
+	{
+		captureBaselineFromSong();
+	}
 	m_applyingExternal = false;
 
 	if (anyApplied)

@@ -267,12 +267,38 @@ bool isFlattenableModelChild(const QDomElement& child, const std::set<QString>* 
 	return true;
 }
 
+//! Relativize an absolute sample path pointing inside <projectDir>/samples/ back to portable 'samples/<rel>'
+QString relativizeSamplePath(const QString& projectDir, const QString& rawSrc)
+{
+	if (rawSrc.isEmpty() || projectDir.isEmpty()) { return rawSrc; }
+	const QFileInfo fi(rawSrc);
+	if (!fi.isAbsolute()) { return rawSrc; }
+
+	const QDir rootDir(QDir(projectDir).canonicalPath().isEmpty()
+		? QFileInfo(projectDir).absoluteFilePath()
+		: QDir(projectDir).canonicalPath());
+	const QString absPath = fi.canonicalFilePath().isEmpty() ? fi.absoluteFilePath() : fi.canonicalFilePath();
+	const QString rel = rootDir.relativeFilePath(absPath);
+	if (!rel.startsWith(QStringLiteral("..")) && !QFileInfo(rel).isAbsolute())
+	{
+		return QDir::fromNativeSeparators(rel);
+	}
+	return rawSrc;
+}
+
 //! Convert generic XML element (e.g., plugin settings, FX effect, eldata) to compact YAML, extracting large blobs
 YAML::Node xmlElementToYaml(const QDomElement& elem, const QString& projectDir, const QString& blobPrefix,
 	int& blobCounter, const std::set<QString>* automatedIds = nullptr,
-	const std::map<QString, QString>* idToSemantic = nullptr)
+	const std::map<QString, QString>* idToSemantic = nullptr,
+	std::map<QString, QByteArray>* virtualFiles = nullptr)
 {
 	YAML::Node node(YAML::NodeType::Map);
+
+	auto emitBlob = [&](const QString& relBlob, const QString& content)
+	{
+		if (virtualFiles) { (*virtualFiles)[relBlob] = content.toUtf8(); }
+		else { writeTextFileAtomic(QDir(projectDir).filePath(relBlob), content); }
+	};
 
 	// Attributes sorted deterministically (including flattened logarithmic/semantically-linked child models)
 	std::map<QString, QString> mergedAttrs;
@@ -300,7 +326,7 @@ YAML::Node xmlElementToYaml(const QDomElement& elem, const QString& projectDir, 
 			QTextStream ts(&xmlBuf);
 			child.save(ts, 2);
 			const QString relBlob = QStringLiteral("blobs/%1_zyn_%2.xml").arg(blobPrefix).arg(++blobCounter);
-			writeTextFileAtomic(QDir(projectDir).filePath(relBlob), xmlBuf);
+			emitBlob(relBlob, xmlBuf);
 			YAML::Node childObj(YAML::NodeType::Map);
 			childObj["tag"] = u8str(child.tagName());
 			childObj["xml_blob"] = u8str(relBlob);
@@ -308,7 +334,8 @@ YAML::Node xmlElementToYaml(const QDomElement& elem, const QString& projectDir, 
 			continue;
 		}
 
-		YAML::Node childObj = xmlElementToYaml(child, projectDir, blobPrefix, blobCounter, automatedIds, idToSemantic);
+		YAML::Node childObj = xmlElementToYaml(child, projectDir, blobPrefix, blobCounter, automatedIds, idToSemantic,
+			virtualFiles);
 		childObj["tag"] = u8str(child.tagName());
 		children.push_back(childObj);
 	}
@@ -321,7 +348,7 @@ YAML::Node xmlElementToYaml(const QDomElement& elem, const QString& projectDir, 
 			const QString relBlob = QStringLiteral("blobs/%1_%2_%3.blob")
 				.arg(blobPrefix, MusicalNotation::slugify(name, QStringLiteral("data")))
 				.arg(++blobCounter);
-			writeTextFileAtomic(QDir(projectDir).filePath(relBlob), val);
+			emitBlob(relBlob, val);
 			YAML::Node blobRef(YAML::NodeType::Map);
 			blobRef["blob"] = u8str(relBlob);
 			attrNode[u8str(name)] = blobRef;
@@ -426,7 +453,8 @@ void yamlToXmlElement(const YAML::Node& node, const QString& projectRoot, const 
 //! Serialize an <fxchain> element into a readable YAML list of effects
 YAML::Node fxChainToYaml(const QDomElement& fxChainElem, const QString& projectDir, const QString& blobPrefix,
 	int& blobCounter, const std::set<QString>* automatedIds = nullptr,
-	const std::map<QString, QString>* idToSemantic = nullptr)
+	const std::map<QString, QString>* idToSemantic = nullptr,
+	std::map<QString, QByteArray>* virtualFiles = nullptr)
 {
 	YAML::Node fxNode(YAML::NodeType::Map);
 	fxNode["enabled"] = (readModelAttrOrChild(fxChainElem, QStringLiteral("enabled"), QStringLiteral("0")) == QStringLiteral("1"));
@@ -468,7 +496,7 @@ YAML::Node fxChainToYaml(const QDomElement& fxChainElem, const QString& projectD
 				continue;
 			}
 			YAML::Node cYaml = xmlElementToYaml(c, projectDir, blobPrefix + QStringLiteral("_fx"), blobCounter,
-				automatedIds, idToSemantic);
+				automatedIds, idToSemantic, virtualFiles);
 			cYaml["tag"] = u8str(cTag);
 			controls.push_back(cYaml);
 		}
@@ -613,7 +641,9 @@ void collectFxChainSemanticIds(const QDomElement& fxChain, const QString& basePr
 //! Build canonical jo_id_t -> semantic path map across an LMMS DataFile DOM
 //! using the exact grammar accepted by compileProject() Stage 2.
 void collectCanonicalSemanticIds(const QDomElement& head, const QDomElement& song,
-	std::map<QString, QString>& idToSemantic)
+	std::map<QString, QString>& idToSemantic,
+	const std::map<int, QString>* mixerSlugByNum = nullptr,
+	const QStringList* orderedTrackSlugs = nullptr)
 {
 	// 1. Project header models
 	if (!head.isNull())
@@ -634,9 +664,17 @@ void collectCanonicalSemanticIds(const QDomElement& head, const QDomElement& son
 		{
 			const int num = ch.attribute(QStringLiteral("num"), QStringLiteral("0")).toInt();
 			const QString name = ch.attribute(QStringLiteral("name"), QStringLiteral("Channel %1").arg(num));
-			const QString slug = QStringLiteral("%1_%2")
-				.arg(num, 2, 10, QLatin1Char('0'))
-				.arg(MusicalNotation::slugify(name, QStringLiteral("channel")));
+			QString slug;
+			if (mixerSlugByNum)
+			{
+				if (const auto it = mixerSlugByNum->find(num); it != mixerSlugByNum->end()) { slug = it->second; }
+			}
+			if (slug.isEmpty())
+			{
+				slug = QStringLiteral("%1_%2")
+					.arg(num, 2, 10, QLatin1Char('0'))
+					.arg(MusicalNotation::slugify(name, QStringLiteral("channel")));
+			}
 			const QString chPrefix = QStringLiteral("mixer/") + slug;
 
 			recordChildModelId(ch.firstChildElement(QStringLiteral("volume")), chPrefix + QStringLiteral("/volume"), idToSemantic);
@@ -668,9 +706,17 @@ void collectCanonicalSemanticIds(const QDomElement& head, const QDomElement& son
 			const int typeCode = track.attribute(QStringLiteral("type"), QStringLiteral("0")).toInt();
 			const QString typeStr = trackTypeToString(typeCode);
 			const QString trackName = track.attribute(QStringLiteral("name"), QStringLiteral("Track %1").arg(trackNum));
-			QString slug = QStringLiteral("%1_%2")
-				.arg(trackNum, 2, 10, QLatin1Char('0'))
-				.arg(MusicalNotation::slugify(trackName, typeStr));
+			QString slug;
+			if (orderedTrackSlugs && (trackNum - 1) < orderedTrackSlugs->size())
+			{
+				slug = (*orderedTrackSlugs)[trackNum - 1];
+			}
+			else
+			{
+				slug = QStringLiteral("%1_%2")
+					.arg(trackNum, 2, 10, QLatin1Char('0'))
+					.arg(MusicalNotation::slugify(trackName, typeStr));
+			}
 			int dedup = 2;
 			while (usedSlugs.count(slug) > 0)
 			{
@@ -854,7 +900,7 @@ YAML::Node loadYamlSafe(const QString& filePath, std::vector<YamlDiagnostic>& di
 
 //! Write a single clip DOM element (<midiclip>, <pattern>, <automationclip>, <sampleclip>, <patternclip>) to YAML
 YAML::Node clipDomToYaml(const QDomElement& clipElem, const TimeSig& sig,
-	const std::map<QString, QString>& idToSemantic)
+	const std::map<QString, QString>& idToSemantic, const QString& projectDir = QString())
 {
 	YAML::Node node(YAML::NodeType::Map);
 	const QString tag = clipElem.tagName();
@@ -971,7 +1017,7 @@ YAML::Node clipDomToYaml(const QDomElement& clipElem, const TimeSig& sig,
 	else if (tag == QStringLiteral("sampleclip"))
 	{
 		node["kind"] = "sample";
-		node["src"] = u8str(clipElem.attribute(QStringLiteral("src")));
+		node["src"] = u8str(relativizeSamplePath(projectDir, clipElem.attribute(QStringLiteral("src"))));
 		if (clipElem.hasAttribute(QStringLiteral("off")))
 		{
 			const tick_t off = clipElem.attribute(QStringLiteral("off")).toInt();
@@ -2750,20 +2796,10 @@ bool ProjectYamlFormat::writeUiStateFile(const QString& projectDir, const QDomDo
 		emitYaml(uiRoot), errorOut);
 }
 
-bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const QString& projectDir,
-	QString* errorOut, bool writeUiState)
+bool ProjectYamlFormat::serializeDataFileToVirtualFiles(const DataFile& dataFile, const QString& projectDir,
+	std::map<QString, QByteArray>& outFiles, QString* errorOut)
 {
-	QDir rootDir(projectDir);
-	if (!rootDir.mkpath(QStringLiteral("."))
-		|| !rootDir.mkpath(QStringLiteral("mixer"))
-		|| !rootDir.mkpath(QStringLiteral("tracks"))
-		|| !rootDir.mkpath(QStringLiteral("presets"))
-		|| !rootDir.mkpath(QStringLiteral("samples"))
-		|| !rootDir.mkpath(QStringLiteral("blobs")))
-	{
-		if (errorOut) { *errorOut = QStringLiteral("Failed to create project directories in ") + projectDir; }
-		return false;
-	}
+	outFiles.clear();
 
 	const QDomElement rootEl = dataFile.documentElement();
 	const QDomElement head = rootEl.firstChildElement(QStringLiteral("head"));
@@ -2778,8 +2814,158 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 	const int tsDen = head.attribute(QStringLiteral("timesig_denominator"), QStringLiteral("4")).toInt();
 	const TimeSig sig(tsNum > 0 ? tsNum : 4, tsDen > 0 ? tsDen : 4);
 
+	// Read existing project metadata & filenames (read-only) to preserve key, project name, and stable slugs
+	QString existingProjectName;
+	QString existingKey;
+	QStringList existingOrderedTrackSlugs;
+	std::map<int, QString> existingMixerSlugByNum;
+	std::map<QString, QString> existingTrackNameBySlug;
+
+	if (!projectDir.isEmpty())
+	{
+		const QDir rootDir(projectDir);
+		const QString manifestPath = rootDir.filePath(QString::fromLatin1(RootManifestName));
+		if (QFileInfo::exists(manifestPath))
+		{
+			std::vector<YamlDiagnostic> ignored;
+			const YAML::Node existingRoot = loadYamlSafe(manifestPath, ignored);
+			if (existingRoot && existingRoot.IsMap())
+			{
+				if (existingRoot["name"]) { existingProjectName = nodeToQString(existingRoot["name"]); }
+				if (existingRoot["key"]) { existingKey = nodeToQString(existingRoot["key"]); }
+				if (existingRoot["tracks"] && existingRoot["tracks"].IsSequence())
+				{
+					for (const auto& t : existingRoot["tracks"])
+					{
+						const QString s = nodeToQString(t);
+						if (!s.isEmpty()) { existingOrderedTrackSlugs.append(s); }
+					}
+				}
+			}
+		}
+
+		const QDir mixerDir(rootDir.filePath(QStringLiteral("mixer")));
+		if (mixerDir.exists())
+		{
+			for (const QString& mf : mixerDir.entryList({QStringLiteral("*.yaml"), QStringLiteral("*.yml")},
+				QDir::Files, QDir::Name))
+			{
+				std::vector<YamlDiagnostic> ignored;
+				const YAML::Node mNode = loadYamlSafe(mixerDir.filePath(mf), ignored);
+				if (mNode && mNode.IsMap() && mNode["index"])
+				{
+					const int idx = mNode["index"].as<int>(-1);
+					if (idx >= 0 && existingMixerSlugByNum.count(idx) == 0)
+					{
+						existingMixerSlugByNum[idx] = QFileInfo(mf).completeBaseName();
+					}
+				}
+			}
+		}
+
+		const QDir tracksDir(rootDir.filePath(QStringLiteral("tracks")));
+		if (tracksDir.exists())
+		{
+			for (const QString& slug : existingOrderedTrackSlugs)
+			{
+				const QString tf = tracksDir.filePath(slug + QStringLiteral("/track.yaml"));
+				if (!QFileInfo::exists(tf)) { continue; }
+				std::vector<YamlDiagnostic> ignored;
+				const YAML::Node tNode = loadYamlSafe(tf, ignored);
+				if (tNode && tNode.IsMap() && tNode["name"])
+				{
+					existingTrackNameBySlug[slug] = nodeToQString(tNode["name"]);
+				}
+			}
+		}
+	}
+
+	// Precompute final mixer slugs and track slugs so semantic automation IDs match the exact written filenames
+	std::map<int, QString> finalMixerSlugByNum;
+	const QDomElement mixerEl = song.firstChildElement(QStringLiteral("mixer"));
+	if (!mixerEl.isNull())
+	{
+		for (QDomElement ch = mixerEl.firstChildElement(QStringLiteral("mixerchannel"));
+			!ch.isNull();
+			ch = ch.nextSiblingElement(QStringLiteral("mixerchannel")))
+		{
+			const int num = ch.attribute(QStringLiteral("num"), QStringLiteral("0")).toInt();
+			const QString name = ch.attribute(QStringLiteral("name"), QStringLiteral("Channel %1").arg(num));
+			QString slug;
+			if (const auto it = existingMixerSlugByNum.find(num); it != existingMixerSlugByNum.end())
+			{
+				slug = it->second;
+			}
+			else
+			{
+				slug = QStringLiteral("%1_%2")
+					.arg(num, 2, 10, QLatin1Char('0'))
+					.arg(MusicalNotation::slugify(name, QStringLiteral("channel")));
+			}
+			finalMixerSlugByNum[num] = slug;
+		}
+	}
+
+	QStringList finalTrackSlugs;
+	const QDomElement tc = song.firstChildElement(QStringLiteral("trackcontainer"));
+	{
+		int trackNum = 0;
+		std::set<QString> usedSlugs;
+		for (QDomElement track = tc.firstChildElement(QStringLiteral("track"));
+			!track.isNull();
+			track = track.nextSiblingElement(QStringLiteral("track")))
+		{
+			++trackNum;
+			const int typeCode = track.attribute(QStringLiteral("type"), QStringLiteral("0")).toInt();
+			const QString typeStr = trackTypeToString(typeCode);
+			const QString trackName = track.attribute(QStringLiteral("name"), QStringLiteral("Track %1").arg(trackNum));
+
+			QString slug;
+			// Prefer existing slug at the same position if its track name matches, or match by existing track name
+			if (trackNum - 1 < existingOrderedTrackSlugs.size())
+			{
+				const QString& candidate = existingOrderedTrackSlugs[trackNum - 1];
+				const auto nameIt = existingTrackNameBySlug.find(candidate);
+				if (usedSlugs.count(candidate) == 0
+					&& (nameIt == existingTrackNameBySlug.end() || nameIt->second == trackName))
+				{
+					slug = candidate;
+				}
+			}
+			if (slug.isEmpty())
+			{
+				for (const QString& candidate : existingOrderedTrackSlugs)
+				{
+					const auto nameIt = existingTrackNameBySlug.find(candidate);
+					if (usedSlugs.count(candidate) == 0 && nameIt != existingTrackNameBySlug.end()
+						&& nameIt->second == trackName)
+					{
+						slug = candidate;
+						break;
+					}
+				}
+			}
+			if (slug.isEmpty())
+			{
+				slug = QStringLiteral("%1_%2")
+					.arg(trackNum, 2, 10, QLatin1Char('0'))
+					.arg(MusicalNotation::slugify(trackName, typeStr));
+			}
+			int dedup = 2;
+			while (usedSlugs.count(slug) > 0)
+			{
+				slug = QStringLiteral("%1_%2_%3")
+					.arg(trackNum, 2, 10, QLatin1Char('0'))
+					.arg(MusicalNotation::slugify(trackName, typeStr))
+					.arg(dedup++);
+			}
+			usedSlugs.insert(slug);
+			finalTrackSlugs.append(slug);
+		}
+	}
+
 	std::map<QString, QString> idToSemantic;
-	collectCanonicalSemanticIds(head, song, idToSemantic);
+	collectCanonicalSemanticIds(head, song, idToSemantic, &finalMixerSlugByNum, &finalTrackSlugs);
 
 	std::set<QString> automatedIds;
 	{
@@ -2793,8 +2979,7 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 
 	int blobCounter = 0;
 
-	// 1. Write mixer channels
-	const QDomElement mixerEl = song.firstChildElement(QStringLiteral("mixer"));
+	// 1. Serialize mixer channels
 	if (!mixerEl.isNull())
 	{
 		for (QDomElement ch = mixerEl.firstChildElement(QStringLiteral("mixerchannel"));
@@ -2803,9 +2988,7 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 		{
 			const int num = ch.attribute(QStringLiteral("num"), QStringLiteral("0")).toInt();
 			const QString name = ch.attribute(QStringLiteral("name"), QStringLiteral("Channel %1").arg(num));
-			const QString slug = QStringLiteral("%1_%2")
-				.arg(num, 2, 10, QLatin1Char('0'))
-				.arg(MusicalNotation::slugify(name, QStringLiteral("channel")));
+			const QString slug = finalMixerSlugByNum[num];
 
 			YAML::Node chNode(YAML::NodeType::Map);
 			chNode["index"] = num;
@@ -2828,7 +3011,8 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 			{
 				if (fx.attribute(QStringLiteral("numofeffects"), QStringLiteral("0")).toInt() > 0)
 				{
-					chNode["fx_chain"] = fxChainToYaml(fx, projectDir, slug, blobCounter, &automatedIds, &idToSemantic);
+					chNode["fx_chain"] = fxChainToYaml(fx, projectDir, slug, blobCounter,
+						&automatedIds, &idToSemantic, &outFiles);
 				}
 			}
 
@@ -2844,45 +3028,23 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 			}
 			if (sends.size() > 0) { chNode["sends"] = sends; }
 
-			if (!writeTextFileAtomic(rootDir.filePath(QStringLiteral("mixer/%1.yaml").arg(slug)),
-				emitYaml(chNode), errorOut))
-			{
-				return false;
-			}
+			outFiles[QStringLiteral("mixer/%1.yaml").arg(slug)] = emitYaml(chNode).toUtf8();
 		}
 	}
 
-	// 2. Write tracks & clips
+	// 2. Serialize tracks & clips
 	YAML::Node trackOrder(YAML::NodeType::Sequence);
-	const QDomElement tc = song.firstChildElement(QStringLiteral("trackcontainer"));
-	int trackNum = 0;
-	std::set<QString> usedSlugs;
+	int trackIdx = 0;
 
 	for (QDomElement track = tc.firstChildElement(QStringLiteral("track"));
 		!track.isNull();
-		track = track.nextSiblingElement(QStringLiteral("track")))
+		track = track.nextSiblingElement(QStringLiteral("track")), ++trackIdx)
 	{
-		++trackNum;
 		const int typeCode = track.attribute(QStringLiteral("type"), QStringLiteral("0")).toInt();
 		const QString typeStr = trackTypeToString(typeCode);
-		const QString trackName = track.attribute(QStringLiteral("name"), QStringLiteral("Track %1").arg(trackNum));
-
-		QString slug = QStringLiteral("%1_%2")
-			.arg(trackNum, 2, 10, QLatin1Char('0'))
-			.arg(MusicalNotation::slugify(trackName, typeStr));
-		int dedup = 2;
-		while (usedSlugs.count(slug) > 0)
-		{
-			slug = QStringLiteral("%1_%2_%3")
-				.arg(trackNum, 2, 10, QLatin1Char('0'))
-				.arg(MusicalNotation::slugify(trackName, typeStr))
-				.arg(dedup++);
-		}
-		usedSlugs.insert(slug);
+		const QString trackName = track.attribute(QStringLiteral("name"), QStringLiteral("Track %1").arg(trackIdx + 1));
+		const QString& slug = finalTrackSlugs[trackIdx];
 		trackOrder.push_back(u8str(slug));
-
-		const QString trackDirPath = rootDir.filePath(QStringLiteral("tracks/") + slug);
-		QDir().mkpath(QDir(trackDirPath).filePath(QStringLiteral("clips")));
 
 		YAML::Node tNode(YAML::NodeType::Map);
 		tNode["name"] = u8str(trackName);
@@ -2929,7 +3091,6 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 					const QDomElement body = inst.firstChildElement(instName);
 					if (!body.isNull())
 					{
-						// Check whether all children are flattenable AutomatableModel wrappers
 						bool allChildrenFlattenable = true;
 						for (QDomElement bc = body.firstChildElement(); !bc.isNull(); bc = bc.nextSiblingElement())
 						{
@@ -2939,7 +3100,6 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 								break;
 							}
 						}
-						// Simple flat attributes (or flattenable model children) -> clean `params:` map
 						if (allChildrenFlattenable)
 						{
 							std::map<QString, QString> mergedParams;
@@ -2957,14 +3117,18 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 								}
 							}
 							YAML::Node params(YAML::NodeType::Map);
-							for (const auto& [k, v] : mergedParams)
+							for (const auto& [k, rawV] : mergedParams)
 							{
+								const QString v = (instName.toLower() == QStringLiteral("audiofileprocessor")
+									&& k == QStringLiteral("src"))
+									? relativizeSamplePath(projectDir, rawV)
+									: rawV;
 								if (v.size() > BlobThresholdChars)
 								{
 									const QString relBlob = QStringLiteral("blobs/%1_%2_%3.blob")
 										.arg(slug, MusicalNotation::slugify(k, QStringLiteral("data")))
 										.arg(++blobCounter);
-									writeTextFileAtomic(rootDir.filePath(relBlob), v);
+									outFiles[relBlob] = v.toUtf8();
 									YAML::Node ref(YAML::NodeType::Map);
 									ref["blob"] = u8str(relBlob);
 									params[u8str(k)] = ref;
@@ -2979,7 +3143,7 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 						else
 						{
 							tNode["instrument_raw"] = xmlElementToYaml(body, projectDir, slug, blobCounter,
-								&automatedIds, &idToSemantic);
+								&automatedIds, &idToSemantic, &outFiles);
 						}
 					}
 				}
@@ -2988,25 +3152,27 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 					!eldata.isNull() && !isDefaultEldata(eldata))
 				{
 					tNode["eldata"] = xmlElementToYaml(eldata, projectDir, slug + QStringLiteral("_el"), blobCounter,
-						&automatedIds, &idToSemantic);
+						&automatedIds, &idToSemantic, &outFiles);
 				}
 				if (const QDomElement arp = it.firstChildElement(QStringLiteral("arpeggiator"));
 					!arp.isNull() && readModelAttrOrChild(arp, QStringLiteral("arp-enabled"), QStringLiteral("0")) == QStringLiteral("1"))
 				{
 					tNode["arpeggiator"] = xmlElementToYaml(arp, projectDir, slug + QStringLiteral("_arp"), blobCounter,
-						&automatedIds, &idToSemantic);
+						&automatedIds, &idToSemantic, &outFiles);
 				}
 				if (const QDomElement chord = it.firstChildElement(QStringLiteral("chordcreator"));
 					!chord.isNull()
 					&& readModelAttrOrChild(chord, QStringLiteral("chord-enabled"), QStringLiteral("0")) == QStringLiteral("1"))
 				{
 					tNode["chordcreator"] = xmlElementToYaml(
-						chord, projectDir, slug + QStringLiteral("_chord"), blobCounter, &automatedIds, &idToSemantic);
+						chord, projectDir, slug + QStringLiteral("_chord"), blobCounter,
+						&automatedIds, &idToSemantic, &outFiles);
 				}
 				if (const QDomElement fx = it.firstChildElement(QStringLiteral("fxchain"));
 					!fx.isNull() && fx.attribute(QStringLiteral("numofeffects"), QStringLiteral("0")).toInt() > 0)
 				{
-					tNode["fx_chain"] = fxChainToYaml(fx, projectDir, slug, blobCounter, &automatedIds, &idToSemantic);
+					tNode["fx_chain"] = fxChainToYaml(fx, projectDir, slug, blobCounter,
+						&automatedIds, &idToSemantic, &outFiles);
 				}
 			}
 		}
@@ -3021,7 +3187,8 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 				if (const QDomElement fx = st.firstChildElement(QStringLiteral("fxchain"));
 					!fx.isNull() && fx.attribute(QStringLiteral("numofeffects"), QStringLiteral("0")).toInt() > 0)
 				{
-					tNode["fx_chain"] = fxChainToYaml(fx, projectDir, slug, blobCounter, &automatedIds, &idToSemantic);
+					tNode["fx_chain"] = fxChainToYaml(fx, projectDir, slug, blobCounter,
+						&automatedIds, &idToSemantic, &outFiles);
 				}
 			}
 		}
@@ -3034,18 +3201,40 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 				if (!innerTc.isNull())
 				{
 					tNode["pattern_store_raw"] = xmlElementToYaml(
-						innerTc, projectDir, slug + QStringLiteral("_pat"), blobCounter);
+						innerTc, projectDir, slug + QStringLiteral("_pat"), blobCounter, nullptr, nullptr, &outFiles);
 				}
 			}
 		}
 
-		if (!writeTextFileAtomic(QDir(trackDirPath).filePath(QStringLiteral("track.yaml")), emitYaml(tNode), errorOut))
+		outFiles[QStringLiteral("tracks/%1/track.yaml").arg(slug)] = emitYaml(tNode).toUtf8();
+
+		// Scan existing clip filenames for this track to keep clip filenames stable
+		std::map<QString, QString> existingClipFileByName;
+		if (!projectDir.isEmpty())
 		{
-			return false;
+			const QDir clipsDir(QDir(projectDir).filePath(QStringLiteral("tracks/%1/clips").arg(slug)));
+			if (clipsDir.exists())
+			{
+				for (const QString& cf : clipsDir.entryList({QStringLiteral("*.yaml"), QStringLiteral("*.yml")},
+					QDir::Files, QDir::Name))
+				{
+					std::vector<YamlDiagnostic> ignored;
+					const YAML::Node cn = loadYamlSafe(clipsDir.filePath(cf), ignored);
+					if (cn && cn.IsMap() && cn["name"])
+					{
+						const QString cname = nodeToQString(cn["name"]);
+						if (!cname.isEmpty() && existingClipFileByName.count(cname) == 0)
+						{
+							existingClipFileByName[cname] = cf;
+						}
+					}
+				}
+			}
 		}
 
-		// Write clips for this track
+		// Serialize clips for this track
 		int clipNum = 0;
+		std::set<QString> usedClipNames;
 		for (QDomElement child = track.firstChildElement(); !child.isNull(); child = child.nextSiblingElement())
 		{
 			const QString tag = child.tagName();
@@ -3057,24 +3246,39 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 			}
 			++clipNum;
 			const QString cName = child.attribute(QStringLiteral("name"), QStringLiteral("clip_%1").arg(clipNum));
-			const QString clipFileName = QStringLiteral("%1_%2.yaml")
-				.arg(clipNum, 2, 10, QLatin1Char('0'))
-				.arg(MusicalNotation::slugify(cName, QStringLiteral("clip")));
-			const YAML::Node cYaml = clipDomToYaml(child, sig, idToSemantic);
-			if (!writeTextFileAtomic(QDir(trackDirPath).filePath(QStringLiteral("clips/") + clipFileName),
-				emitYaml(cYaml), errorOut))
+			QString clipFileName;
+			if (const auto cit = existingClipFileByName.find(cName);
+				cit != existingClipFileByName.end() && usedClipNames.count(cit->second) == 0)
 			{
-				return false;
+				clipFileName = cit->second;
 			}
+			else
+			{
+				clipFileName = QStringLiteral("%1_%2.yaml")
+					.arg(clipNum, 2, 10, QLatin1Char('0'))
+					.arg(MusicalNotation::slugify(cName, QStringLiteral("clip")));
+				int dedup = 2;
+				while (usedClipNames.count(clipFileName) > 0)
+				{
+					clipFileName = QStringLiteral("%1_%2_%3.yaml")
+						.arg(clipNum, 2, 10, QLatin1Char('0'))
+						.arg(MusicalNotation::slugify(cName, QStringLiteral("clip")))
+						.arg(dedup++);
+				}
+			}
+			usedClipNames.insert(clipFileName);
+			const YAML::Node cYaml = clipDomToYaml(child, sig, idToSemantic, projectDir);
+			outFiles[QStringLiteral("tracks/%1/clips/%2").arg(slug, clipFileName)] = emitYaml(cYaml).toUtf8();
 		}
 	}
 
-	// 3. Write root project.yaml
+	// 3. Serialize root project.yaml (preserving existing key & project name when present)
 	YAML::Node projectNode(YAML::NodeType::Map);
 	projectNode["format_version"] = 1;
-	projectNode["name"] = u8str(QFileInfo(projectDir).fileName());
+	projectNode["name"] = u8str(existingProjectName.isEmpty() ? QFileInfo(projectDir).fileName() : existingProjectName);
 	projectNode["bpm"] = readModelAttrOrChild(head, QStringLiteral("bpm"), QStringLiteral("120")).toDouble();
 	projectNode["time_signature"] = u8str(QStringLiteral("%1/%2").arg(sig.numerator()).arg(sig.denominator()));
+	if (!existingKey.isEmpty()) { projectNode["key"] = u8str(existingKey); }
 	projectNode["master_volume"] = readModelAttrOrChild(head, QStringLiteral("mastervol"), QStringLiteral("100")).toDouble();
 	const int mp = readModelAttrOrChild(head, QStringLiteral("masterpitch"), QStringLiteral("0")).toInt();
 	if (mp != 0) { projectNode["master_pitch"] = mp; }
@@ -3085,14 +3289,106 @@ bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const
 		const QDomElement extraEl = song.firstChildElement(QString::fromLatin1(extra));
 		if (!extraEl.isNull() && !extraEl.firstChildElement().isNull())
 		{
-			projectNode[extra] = xmlElementToYaml(extraEl, projectDir, QString::fromLatin1(extra), blobCounter);
+			projectNode[extra] = xmlElementToYaml(extraEl, projectDir, QString::fromLatin1(extra), blobCounter,
+				nullptr, nullptr, &outFiles);
 		}
 	}
 
-	if (!writeTextFileAtomic(rootDir.filePath(QString::fromLatin1(RootManifestName)), emitYaml(projectNode), errorOut))
+	outFiles[QString::fromLatin1(RootManifestName)] = emitYaml(projectNode).toUtf8();
+	return true;
+}
+
+bool ProjectYamlFormat::writeProjectFromDataFile(const DataFile& dataFile, const QString& projectDir,
+	QString* errorOut, bool writeUiState)
+{
+	QDir rootDir(projectDir);
+	if (!rootDir.mkpath(QStringLiteral("."))
+		|| !rootDir.mkpath(QStringLiteral("mixer"))
+		|| !rootDir.mkpath(QStringLiteral("tracks"))
+		|| !rootDir.mkpath(QStringLiteral("presets"))
+		|| !rootDir.mkpath(QStringLiteral("samples"))
+		|| !rootDir.mkpath(QStringLiteral("blobs")))
+	{
+		if (errorOut) { *errorOut = QStringLiteral("Failed to create project directories in ") + projectDir; }
+		return false;
+	}
+
+	std::map<QString, QByteArray> files;
+	if (!serializeDataFileToVirtualFiles(dataFile, projectDir, files, errorOut))
 	{
 		return false;
 	}
+
+	for (const auto& [relPath, bytes] : files)
+	{
+		if (!writeTextFileAtomic(rootDir.filePath(relPath), QString::fromUtf8(bytes), errorOut))
+		{
+			return false;
+		}
+	}
+
+	if (writeUiState)
+	{
+		writeUiStateFile(projectDir, dataFile, errorOut);
+	}
+
+	return true;
+}
+
+bool ProjectYamlFormat::writeProjectIncremental(const DataFile& dataFile, const QString& projectDir,
+	std::map<QString, QByteArray>& baselineFiles, QStringList* outWrittenFiles,
+	QStringList* outRemovedFiles, QString* errorOut, bool writeUiState)
+{
+	QDir rootDir(projectDir);
+	if (!rootDir.mkpath(QStringLiteral(".")))
+	{
+		if (errorOut) { *errorOut = QStringLiteral("Failed to access project directory: ") + projectDir; }
+		return false;
+	}
+
+	std::map<QString, QByteArray> newFiles;
+	if (!serializeDataFileToVirtualFiles(dataFile, projectDir, newFiles, errorOut))
+	{
+		return false;
+	}
+
+	// Write only added or modified files
+	for (const auto& [relPath, bytes] : newFiles)
+	{
+		const auto prevIt = baselineFiles.find(relPath);
+		if (prevIt != baselineFiles.end() && prevIt->second == bytes)
+		{
+			continue; // Unchanged relative to baseline: keep file on disk untouched!
+		}
+		if (!writeTextFileAtomic(rootDir.filePath(relPath), QString::fromUtf8(bytes), errorOut))
+		{
+			return false;
+		}
+		if (outWrittenFiles) { outWrittenFiles->append(relPath); }
+	}
+
+	// Remove files that existed in baselineFiles and are no longer present
+	for (const auto& [oldRel, _] : baselineFiles)
+	{
+		if (newFiles.count(oldRel) == 0)
+		{
+			const QString absOld = rootDir.filePath(oldRel);
+			if (QFileInfo::exists(absOld) && QFile::remove(absOld))
+			{
+				if (outRemovedFiles) { outRemovedFiles->append(oldRel); }
+				// Prune now-empty clips/ or track directories cleanly
+				QDir parentDir = QFileInfo(absOld).dir();
+				while (parentDir.absolutePath().startsWith(rootDir.filePath(QStringLiteral("tracks/")))
+					&& parentDir.entryList(QDir::NoDotAndDotDot | QDir::AllEntries).isEmpty())
+				{
+					const QString dirName = parentDir.dirName();
+					if (!parentDir.cdUp() || !parentDir.rmdir(dirName)) { break; }
+				}
+			}
+		}
+	}
+
+	baselineFiles = std::move(newFiles);
 
 	if (writeUiState)
 	{

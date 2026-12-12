@@ -25,9 +25,11 @@
 #ifndef LMMS_PROJECT_YAML_FORMAT_H
 #define LMMS_PROJECT_YAML_FORMAT_H
 
+#include <map>
 #include <memory>
 #include <vector>
 
+#include <QByteArray>
 #include <QDomDocument>
 #include <QString>
 #include <QStringList>
@@ -155,9 +157,19 @@ public:
 		std::vector<YamlDiagnostic>* outDiagnostics = nullptr,
 		bool includeUiState = true);
 
+	//! Decompose an LMMS DataFile (SongProject) into an in-memory map of relative path -> file bytes (no disk writes)
+	static bool serializeDataFileToVirtualFiles(const DataFile& dataFile, const QString& projectDir,
+		std::map<QString, QByteArray>& outFiles, QString* errorOut = nullptr);
+
 	//! Decompose an LMMS DataFile (SongProject) into a Codepositor YAML project directory
 	static bool writeProjectFromDataFile(const DataFile& dataFile, const QString& projectDir,
 		QString* errorOut = nullptr, bool writeUiState = true);
+
+	//! Incrementally write only files whose serialized content differs from baselineFiles,
+	//! removing files that existed in baselineFiles and are no longer present, then updating baselineFiles.
+	static bool writeProjectIncremental(const DataFile& dataFile, const QString& projectDir,
+		std::map<QString, QByteArray>& baselineFiles, QStringList* outWrittenFiles = nullptr,
+		QStringList* outRemovedFiles = nullptr, QString* errorOut = nullptr, bool writeUiState = true);
 
 	//! Import a modern LMMS (.mmp / .mmpz) file into a Codepositor YAML project directory
 	static bool importModernLmmsProject(const QString& lmmsFilePath, const QString& targetDir,

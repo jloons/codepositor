@@ -74,6 +74,13 @@ public:
 	//! Resolve a conflict by keeping the current in-memory GUI state and writing it to disk
 	bool keepLocalAndWrite();
 
+	//! Perform a granular incremental write of only modified/deleted YAML files against the baseline snapshot
+	bool writeIncrementalFromDataFile(const DataFile& dataFile, QStringList* outWritten = nullptr,
+		QStringList* outRemoved = nullptr);
+
+	//! Refresh the in-memory baseline snapshot from an explicit DataFile (no disk writes)
+	void refreshBaselineFromDataFile(const DataFile& dataFile);
+
 	//! Safely detach any open editors (PianoRoll, AutomationEditor) & remove a Track + its windows (incl. ZynAddSubFX/VST)
 	static void safelyRemoveTrackWithDependentWindows(Song* song, Track* track);
 
@@ -100,6 +107,7 @@ private:
 	bool reconcileProjectManifest();
 
 	Track* findTrackBySlug(const QString& slug) const;
+	void captureBaselineFromSong();
 
 	Song* m_song = nullptr;
 	QString m_projectRoot;
@@ -113,6 +121,7 @@ private:
 	bool m_hasPendingLocalEdit = false;
 
 	std::map<QString, QByteArray> m_knownHashes;
+	std::map<QString, QByteArray> m_baselineFiles;
 	std::set<QString> m_pendingExternalFiles;
 	bool m_pendingDirRescan = false;
 };

@@ -1308,7 +1308,14 @@ bool Song::saveProjectFile(const QString & filename, bool withResources)
 		|| filename.endsWith(QStringLiteral("/project.yaml")) || filename == QStringLiteral("project.yaml"))
 	{
 		const QString projRoot = ProjectYamlFormat::resolveProjectRoot(filename);
-		writeStatus = ProjectYamlFormat::writeProjectFromDataFile(dataFile, projRoot, nullptr, true);
+		if (m_syncManager && m_syncManager->isWatching() && m_syncManager->watchedProjectRoot() == projRoot)
+		{
+			writeStatus = m_syncManager->writeIncrementalFromDataFile(dataFile);
+		}
+		else
+		{
+			writeStatus = ProjectYamlFormat::writeProjectFromDataFile(dataFile, projRoot, nullptr, true);
+		}
 	}
 	else
 	{
