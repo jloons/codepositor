@@ -166,6 +166,89 @@ bool wantHelp(QStringList& args)
 	return takeFlag(args, QStringLiteral("--help"), QStringLiteral("-h"));
 }
 
+bool rejectUnknownFlags(const QStringList& args, const QString& cmdName)
+{
+	for (const QString& tok : args)
+	{
+		if (tok.startsWith(QStringLiteral("--"))
+			|| (tok.size() == 2 && tok[0] == QLatin1Char('-') && tok[1].isLetter()))
+		{
+			QTextStream err(stderr);
+			err << "Error: unknown or incomplete option '" << tok << "' for '" << cmdName
+				<< "'. Run 'codepositor " << cmdName << " --help' for valid options.\n";
+			return false;
+		}
+	}
+	return true;
+}
+
+//! Walk up parent directories from a file/dir to read project.yaml's `bpm:` if present
+double detectProjectBpmFromPath(const QString& path, double fallbackBpm = 120.0)
+{
+	QFileInfo fi(path);
+	QDir dir = fi.isDir() ? QDir(fi.absoluteFilePath()) : fi.absoluteDir();
+	for (int depth = 0; depth < 6; ++depth)
+	{
+		const QString manifest = dir.filePath(QString::fromLatin1(ProjectYamlFormat::RootManifestName));
+		if (QFileInfo::exists(manifest))
+		{
+			try
+			{
+				const YAML::Node root = YAML::LoadFile(toStd(manifest));
+				if (root && root.IsMap() && root["bpm"])
+				{
+					const double b = root["bpm"].as<double>(fallbackBpm);
+					if (b >= 10.0 && b <= 999.0) { return b; }
+				}
+			}
+			catch (...) {}
+			break;
+		}
+		if (!dir.cdUp()) { break; }
+	}
+	return fallbackBpm;
+}
+
+bool isSecondarySyncParam(const QString& key)
+{
+	return key.endsWith(QStringLiteral("_numerator"))
+		|| key.endsWith(QStringLiteral("_denominator"))
+		|| key.endsWith(QStringLiteral("_syncmode"))
+		|| key == QStringLiteral("AnalyseIn")
+		|| key == QStringLiteral("AnalyseOut")
+		|| key == QStringLiteral("userwavefile0")
+		|| key == QStringLiteral("userwavefile1")
+		|| key == QStringLiteral("userwavefile2");
+}
+
+int snippetParamPriority(const QString& key)
+{
+	const QString k = key.toLower();
+	if (k == QStringLiteral("src") || k == QStringLiteral("o1") || k == QStringLiteral("o2")
+		|| k.startsWith(QStringLiteral("wavetype")) || k.startsWith(QStringLiteral("vol"))
+		|| k == QStringLiteral("threshold") || k == QStringLiteral("ratio")
+		|| k == QStringLiteral("attack") || k == QStringLiteral("release")
+		|| k == QStringLiteral("knee") || k == QStringLiteral("outgain") || k == QStringLiteral("mix")
+		|| k == QStringLiteral("size") || k == QStringLiteral("color")
+		|| k == QStringLiteral("delaytimesamples") || k == QStringLiteral("feebackamount")
+		|| k == QStringLiteral("width") || k == QStringLiteral("freq") || k == QStringLiteral("gain"))
+	{
+		return 0;
+	}
+	if (k.startsWith(QStringLiteral("hp")) || k.startsWith(QStringLiteral("lp"))
+		|| k.startsWith(QStringLiteral("peak")) || k.startsWith(QStringLiteral("lowshelf"))
+		|| k.startsWith(QStringLiteral("highshelf")) || k.startsWith(QStringLiteral("coarse"))
+		|| k.startsWith(QStringLiteral("o1")) || k.startsWith(QStringLiteral("o2"))
+		|| k.startsWith(QStringLiteral("o3")) || k.startsWith(QStringLiteral("f1"))
+		|| k.startsWith(QStringLiteral("amp")) || k.startsWith(QStringLiteral("pan"))
+		|| k == QStringLiteral("input_gain") || k == QStringLiteral("output_gain"))
+	{
+		return 1;
+	}
+	if (isSecondarySyncParam(key)) { return 3; }
+	return 2;
+}
+
 void writeOut(const YAML::Node& node, OutputFormat fmt)
 {
 	QTextStream out(stdout);
@@ -1201,6 +1284,7 @@ int CodepositorCli::cmdInit(const QStringList& rawArgs)
 	const OutputFormat fmt = extractFormat(args);
 	const QString name = takeOptionValue(args, QStringLiteral("--name"), QStringLiteral("-n"));
 	const QString tmpl = takeOptionValue(args, QStringLiteral("--template"), QStringLiteral("-t"));
+	if (!rejectUnknownFlags(args, QStringLiteral("init"))) { return EXIT_FAILURE; }
 
 	if (args.isEmpty())
 	{
@@ -1237,6 +1321,7 @@ int CodepositorCli::cmdImport(const QStringList& rawArgs)
 	}
 
 	const OutputFormat fmt = extractFormat(args);
+	if (!rejectUnknownFlags(args, QStringLiteral("import"))) { return EXIT_FAILURE; }
 	if (args.size() < 2)
 	{
 		QTextStream err(stderr);
@@ -1277,6 +1362,7 @@ int CodepositorCli::cmdImportMidi(const QStringList& rawArgs)
 	const QString projectPath = takeOptionValue(args, QStringLiteral("--project"), QStringLiteral("-p"));
 	const QString clipNameOpt = takeOptionValue(args, QStringLiteral("--clip"), QStringLiteral("-c"));
 	const QString midiTrackStr = takeOptionValue(args, QStringLiteral("--midi-track"));
+	if (!rejectUnknownFlags(args, QStringLiteral("import-midi"))) { return EXIT_FAILURE; }
 
 	if (args.isEmpty() || trackSlug.isEmpty())
 	{
@@ -1333,6 +1419,7 @@ int CodepositorCli::cmdValidate(const QStringList& rawArgs)
 	const OutputFormat fmt = extractFormat(args);
 	const QString singleFile = takeOptionValue(args, QStringLiteral("--file"), QStringLiteral("-f"));
 	const bool strict = takeFlag(args, QStringLiteral("--strict"));
+	if (!rejectUnknownFlags(args, QStringLiteral("validate"))) { return EXIT_FAILURE; }
 	const QString projectDir = args.isEmpty() ? QDir::currentPath() : args.first();
 
 	ConfigManager::inst()->loadConfigFile();
@@ -1371,6 +1458,7 @@ int CodepositorCli::cmdInspect(const QStringList& rawArgs)
 	}
 
 	const OutputFormat fmt = extractFormat(args);
+	if (!rejectUnknownFlags(args, QStringLiteral("inspect"))) { return EXIT_FAILURE; }
 	const QString projectDir = args.isEmpty() ? QDir::currentPath() : args.first();
 
 	const ProjectSummary summary = ProjectYamlFormat::inspectProject(projectDir);
@@ -1455,6 +1543,7 @@ int CodepositorCli::cmdSchema(const QStringList& rawArgs)
 		return EXIT_SUCCESS;
 	}
 
+	if (!rejectUnknownFlags(args, QStringLiteral("schema"))) { return EXIT_FAILURE; }
 	const QString topic = args.isEmpty() ? QStringLiteral("all") : args.first().trimmed().toLower();
 	QTextStream out(stdout);
 
@@ -1582,12 +1671,12 @@ int CodepositorCli::cmdSchema(const QStringList& rawArgs)
 			<< "      controls:\n"
 			<< "        - tag: ReverbSCControls\n"
 			<< "          attrs: {size: 0.80, color: 6500, input_gain: 0, output_gain: 0}\n"
-			<< "    - name: delay                # tag: Delay (DelayTimeSamples, LfoTime, LfoAmount, Feedback, OutGain)\n"
+			<< "    - name: delay                # tag: Delay (DelayTimeSamples, LfoTime, LfoAmount, FeebackAmount, OutGain)\n"
 			<< "      on: true\n"
 			<< "      wet: 0.25\n"
 			<< "      controls:\n"
 			<< "        - tag: Delay\n"
-			<< "          attrs: {DelayTimeSamples: 0.375, Feedback: 0.35}\n"
+			<< "          attrs: {DelayTimeSamples: 0.375, FeebackAmount: 0.35}  # note LMMS spelling without 'd'\n"
 			<< "    - name: compressor           # tag: CompressorControls (threshold, ratio, attack, release, knee, outGain)\n"
 			<< "      on: true\n"
 			<< "      wet: 1.0\n"
@@ -1647,6 +1736,7 @@ int CodepositorCli::cmdTheory(const QStringList& rawArgs)
 	const QString rangeOpt = takeOptionValue(args, QStringLiteral("--range"), QStringLiteral("-r"));
 	const bool voiceLeadFlag = takeFlag(args, QStringLiteral("--voice-lead"));
 	const bool noVoiceLead = takeFlag(args, QStringLiteral("--no-voice-lead"));
+	if (!rejectUnknownFlags(args, QStringLiteral("theory"))) { return EXIT_FAILURE; }
 
 	if (args.size() < 2)
 	{
@@ -1815,6 +1905,7 @@ int CodepositorCli::cmdGroove(const QStringList& rawArgs)
 	const QString velStr = takeOptionValue(args, QStringLiteral("--humanize-vel"));
 	const QString bpmStr = takeOptionValue(args, QStringLiteral("--bpm"));
 	const QString seedStr = takeOptionValue(args, QStringLiteral("--seed"));
+	if (!rejectUnknownFlags(args, QStringLiteral("groove"))) { return EXIT_FAILURE; }
 
 	if (args.isEmpty())
 	{
@@ -1827,7 +1918,7 @@ int CodepositorCli::cmdGroove(const QStringList& rawArgs)
 	const double swing = swingStr.isEmpty() ? 0.5 : swingStr.toDouble();
 	const double timingMs = timingStr.isEmpty() ? 0.0 : timingStr.toDouble();
 	const int velJitter = velStr.isEmpty() ? 0 : velStr.toInt();
-	const double bpm = bpmStr.isEmpty() ? 120.0 : bpmStr.toDouble();
+	const double bpm = bpmStr.isEmpty() ? detectProjectBpmFromPath(args.first(), 120.0) : bpmStr.toDouble();
 	const unsigned int seed = seedStr.isEmpty() ? 42u : seedStr.toUInt();
 
 	int modified = 0;
@@ -1843,6 +1934,7 @@ int CodepositorCli::cmdGroove(const QStringList& rawArgs)
 	YAML::Node out(YAML::NodeType::Map);
 	out["status"] = "ok";
 	out["clip_file"] = toStd(args.first());
+	out["bpm"] = round2(bpm);
 	out["swing"] = round2(swing);
 	out["humanize_timing_ms"] = round2(timingMs);
 	out["humanize_vel"] = velJitter;
@@ -1866,6 +1958,7 @@ int CodepositorCli::cmdPreset(const QStringList& rawArgs)
 	const OutputFormat fmt = extractFormat(args);
 	const bool installGlobal = takeFlag(args, QStringLiteral("--global"), QStringLiteral("-g"));
 	const QString projectDir = takeOptionValue(args, QStringLiteral("--project"), QStringLiteral("-p"));
+	if (!rejectUnknownFlags(args, QStringLiteral("preset"))) { return EXIT_FAILURE; }
 
 	if (args.isEmpty())
 	{
@@ -1941,6 +2034,7 @@ int CodepositorCli::cmdListPlugins(const QString& kind, const QStringList& rawAr
 	}
 
 	const OutputFormat fmt = extractFormat(args);
+	if (!rejectUnknownFlags(args, QStringLiteral("list-") + kind + QStringLiteral("s"))) { return EXIT_FAILURE; }
 	ConfigManager::inst()->loadConfigFile();
 	PluginFactory::setupSearchPaths();
 
@@ -1994,6 +2088,7 @@ int CodepositorCli::cmdListSamples(const QStringList& rawArgs)
 	const QString limitStr = takeOptionValue(args, QStringLiteral("--limit"), QStringLiteral("-l"));
 	q.limit = limitStr.isEmpty() ? 50 : limitStr.toInt();
 	const QString proj = takeOptionValue(args, QStringLiteral("--project"), QStringLiteral("-p"));
+	if (!rejectUnknownFlags(args, QStringLiteral("list-samples"))) { return EXIT_FAILURE; }
 
 	const auto hits = AssetIndex::searchAssets(q, proj.isEmpty() ? QDir::currentPath() : proj);
 	YAML::Node out(YAML::NodeType::Map);
@@ -2017,6 +2112,7 @@ int CodepositorCli::cmdListTargets(const QStringList& rawArgs)
 	}
 
 	const OutputFormat fmt = extractFormat(args);
+	if (!rejectUnknownFlags(args, QStringLiteral("list-targets"))) { return EXIT_FAILURE; }
 	QString projectDir = QDir::currentPath();
 	QString filter;
 	if (args.size() >= 2)
@@ -2098,190 +2194,238 @@ int CodepositorCli::cmdDescribePlugin(const QStringList& rawArgs)
 	if (wantHelp(args))
 	{
 		QTextStream out(stdout);
-		out << "Usage: codepositor describe-plugin <plugin-name> [--full] [--yaml-snippet]\n"
+		out << "Usage: codepositor describe-plugin <plugin-name> [plugin2 ...] [--full] [--yaml-snippet] [--minimal|--all]\n"
 			<< "  --full          Expand large base64/binary default parameters\n"
-			<< "  --yaml-snippet  Print a ready-to-paste YAML block for track.yaml or fx_chain\n";
+			<< "  --yaml-snippet  Print a ready-to-paste YAML block for track.yaml or fx_chain\n"
+			<< "  --minimal       With --yaml-snippet, limit to top 16 prioritized controls\n"
+			<< "  --all           With --yaml-snippet, include tempo-sync bookkeeping keys (*_numerator/_denominator/_syncmode)\n";
 		return EXIT_SUCCESS;
 	}
 
 	const OutputFormat fmt = extractFormat(args);
 	const bool fullBlobs = takeFlag(args, QStringLiteral("--full"));
 	const bool yamlSnippet = takeFlag(args, QStringLiteral("--yaml-snippet"));
+	const bool minimalSnippet = takeFlag(args, QStringLiteral("--minimal"));
+	const bool allSnippet = takeFlag(args, QStringLiteral("--all"));
+	if (!rejectUnknownFlags(args, QStringLiteral("describe-plugin"))) { return EXIT_FAILURE; }
 
 	if (args.isEmpty())
 	{
 		QTextStream err(stderr);
-		err << "Usage: codepositor describe-plugin <plugin-name> [--full] [--yaml-snippet]\n";
+		err << "Usage: codepositor describe-plugin <plugin-name> [plugin2 ...] [--full] [--yaml-snippet] [--minimal|--all]\n";
 		return EXIT_FAILURE;
 	}
 
-	const QString pluginName = args.first().trimmed().toLower();
 	Engine::init(true);
 	PluginFactory::setupSearchPaths();
 
-	const auto info = getPluginFactory()->pluginInfo(pluginName.toUtf8().constData());
-	if (info.isNull() || !info.descriptor)
+	auto describeSingle = [&](const QString& pluginName, YAML::Node& resultOut, QString& errOut) -> bool
 	{
-		Engine::destroy();
-		QTextStream err(stderr);
-		err << "Error: plugin '" << pluginName << "' not found. Use 'list-instruments' or 'list-effects'.\n";
-		return EXIT_FAILURE;
-	}
-
-	YAML::Node out(YAML::NodeType::Map);
-	out["name"] = info.descriptor->name;
-	if (info.descriptor->displayName) { out["display_name"] = info.descriptor->displayName; }
-	if (info.descriptor->description) { out["description"] = info.descriptor->description; }
-	out["type"] = (info.descriptor->type == Plugin::Type::Effect ? "effect" : "instrument");
-
-	auto populateControlsAndDefaults = [&](SerializingObject* serialObj, QObject* modelRoot,
-		QString& outControlsTag, std::map<QString, QString>& outDefaultMap)
-	{
-		QDomDocument doc(QStringLiteral("inspect"));
-		QDomElement root = doc.createElement(QStringLiteral("root"));
-		doc.appendChild(root);
-		const QDomElement saved = serialObj->saveState(doc, root);
-		outControlsTag = saved.tagName();
-
-		const auto savedParams = extractSavedParams(saved);
-		YAML::Node defaults(YAML::NodeType::Map);
-		for (const auto& [k, rawVal] : savedParams)
+		const auto info = getPluginFactory()->pluginInfo(pluginName.toUtf8().constData());
+		if (info.isNull() || !info.descriptor)
 		{
-			outDefaultMap[k] = rawVal;
-			defaults[toStd(k)] = toStd(formatParamValue(rawVal, fullBlobs));
+			errOut = QStringLiteral("plugin '%1' not found. Use 'list-instruments' or 'list-effects'.").arg(pluginName);
+			return false;
 		}
-		if (defaults.size() > 0) { out["default_params"] = defaults; }
 
-		const QList<AutomatableModel*> childModels = modelRoot->findChildren<AutomatableModel*>();
-		const auto keyMap = probeModelParamKeys(serialObj, childModels);
+		YAML::Node out(YAML::NodeType::Map);
+		out["name"] = info.descriptor->name;
+		if (info.descriptor->displayName) { out["display_name"] = info.descriptor->displayName; }
+		if (info.descriptor->description) { out["description"] = info.descriptor->description; }
+		out["type"] = (info.descriptor->type == Plugin::Type::Effect ? "effect" : "instrument");
 
-		YAML::Node models(YAML::NodeType::Sequence);
-		for (AutomatableModel* m : childModels)
+		auto populateControlsAndDefaults = [&](SerializingObject* serialObj, QObject* modelRoot,
+			QString& outControlsTag, std::map<QString, QString>& outDefaultMap)
 		{
-			if (!m) { continue; }
-			const auto keyIt = keyMap.find(m);
-			const QString paramKey = (keyIt != keyMap.end()) ? keyIt->second : QString();
-			if (m->displayName().isEmpty() && paramKey.isEmpty()) { continue; }
+			QDomDocument doc(QStringLiteral("inspect"));
+			QDomElement root = doc.createElement(QStringLiteral("root"));
+			doc.appendChild(root);
+			const QDomElement saved = serialObj->saveState(doc, root);
+			outControlsTag = saved.tagName();
 
-			YAML::Node mn(YAML::NodeType::Map);
-			if (!paramKey.isEmpty()) { mn["param"] = toStd(paramKey); }
-			if (!m->displayName().isEmpty()) { mn["label"] = toStd(m->displayName()); }
-			mn["min"] = m->minValue<float>();
-			mn["max"] = m->maxValue<float>();
-			mn["step"] = m->step<float>();
-			mn["default"] = m->initValue<float>();
-			if (m->isScaleLogarithmic()) { mn["scale"] = "log"; }
-
-			if (auto* cb = dynamic_cast<ComboBoxModel*>(m))
+			const auto savedParams = extractSavedParams(saved);
+			YAML::Node defaults(YAML::NodeType::Map);
+			for (const auto& [k, rawVal] : savedParams)
 			{
-				YAML::Node opts(YAML::NodeType::Sequence);
-				opts.SetStyle(YAML::EmitterStyle::Flow);
-				for (int idx = 0; idx < cb->size(); ++idx)
-				{
-					opts.push_back(toStd(QStringLiteral("%1=%2").arg(idx).arg(cb->itemText(idx))));
-				}
-				mn["enum"] = opts;
+				outDefaultMap[k] = rawVal;
+				defaults[toStd(k)] = toStd(formatParamValue(rawVal, fullBlobs));
 			}
-			else if (!paramKey.isEmpty())
+			if (defaults.size() > 0) { out["default_params"] = defaults; }
+
+			const QList<AutomatableModel*> childModels = modelRoot->findChildren<AutomatableModel*>();
+			const auto keyMap = probeModelParamKeys(serialObj, childModels);
+
+			YAML::Node models(YAML::NodeType::Sequence);
+			for (AutomatableModel* m : childModels)
 			{
-				const QStringList knownEnum = knownEnumForParam(pluginName, paramKey);
-				if (!knownEnum.isEmpty())
+				if (!m) { continue; }
+				const auto keyIt = keyMap.find(m);
+				const QString paramKey = (keyIt != keyMap.end()) ? keyIt->second : QString();
+				if (m->displayName().isEmpty() && paramKey.isEmpty()) { continue; }
+
+				YAML::Node mn(YAML::NodeType::Map);
+				if (!paramKey.isEmpty()) { mn["param"] = toStd(paramKey); }
+				if (!m->displayName().isEmpty()) { mn["label"] = toStd(m->displayName()); }
+				mn["min"] = m->minValue<float>();
+				mn["max"] = m->maxValue<float>();
+				mn["step"] = m->step<float>();
+				mn["default"] = m->initValue<float>();
+				if (m->isScaleLogarithmic()) { mn["scale"] = "log"; }
+
+				if (auto* cb = dynamic_cast<ComboBoxModel*>(m))
 				{
 					YAML::Node opts(YAML::NodeType::Sequence);
 					opts.SetStyle(YAML::EmitterStyle::Flow);
-					for (const QString& item : knownEnum) { opts.push_back(toStd(item)); }
+					for (int idx = 0; idx < cb->size(); ++idx)
+					{
+						opts.push_back(toStd(QStringLiteral("%1=%2").arg(idx).arg(cb->itemText(idx))));
+					}
 					mn["enum"] = opts;
 				}
+				else if (!paramKey.isEmpty())
+				{
+					const QStringList knownEnum = knownEnumForParam(pluginName, paramKey);
+					if (!knownEnum.isEmpty())
+					{
+						YAML::Node opts(YAML::NodeType::Sequence);
+						opts.SetStyle(YAML::EmitterStyle::Flow);
+						for (const QString& item : knownEnum) { opts.push_back(toStd(item)); }
+						mn["enum"] = opts;
+					}
+				}
+				models.push_back(mn);
 			}
-			models.push_back(mn);
-		}
-		if (models.size() > 0) { out["controls"] = models; }
-	};
+			if (models.size() > 0) { out["controls"] = models; }
+		};
 
-	QString controlsTag;
-	std::map<QString, QString> defaultMap;
+		QString controlsTag;
+		std::map<QString, QString> defaultMap;
 
-	if (info.descriptor->type == Plugin::Type::Instrument)
-	{
-		auto* track = dynamic_cast<InstrumentTrack*>(Track::create(Track::Type::Instrument, Engine::getSong()));
-		if (track)
-		{
-			if (Instrument* inst = track->loadInstrument(pluginName))
-			{
-				populateControlsAndDefaults(inst, inst, controlsTag, defaultMap);
-			}
-		}
-	}
-	else if (info.descriptor->type == Plugin::Type::Effect)
-	{
-		EffectChain fxChain(nullptr);
-		Effect* eff = Effect::instantiate(pluginName, &fxChain, nullptr);
-		if (eff && eff->isOkay() && eff->controls())
-		{
-			EffectControls* ctrls = eff->controls();
-			out["controls_tag"] = toStd(ctrls->nodeName());
-			populateControlsAndDefaults(ctrls, ctrls, controlsTag, defaultMap);
-		}
-		delete eff;
-	}
-
-	Engine::destroy();
-
-	if (yamlSnippet)
-	{
-		YAML::Node snippet(YAML::NodeType::Map);
 		if (info.descriptor->type == Plugin::Type::Instrument)
 		{
-			snippet["name"] = info.descriptor->displayName ? info.descriptor->displayName : info.descriptor->name;
-			snippet["type"] = "instrument";
-			snippet["instrument"] = info.descriptor->name;
-			snippet["vol"] = 75;
-			snippet["mixer_channel"] = 0;
-			YAML::Node params(YAML::NodeType::Map);
-			int count = 0;
+			auto* track = dynamic_cast<InstrumentTrack*>(Track::create(Track::Type::Instrument, Engine::getSong()));
+			if (track)
+			{
+				if (Instrument* inst = track->loadInstrument(pluginName))
+				{
+					populateControlsAndDefaults(inst, inst, controlsTag, defaultMap);
+				}
+			}
+		}
+		else if (info.descriptor->type == Plugin::Type::Effect)
+		{
+			EffectChain fxChain(nullptr);
+			Effect* eff = Effect::instantiate(pluginName, &fxChain, nullptr);
+			if (eff && eff->isOkay() && eff->controls())
+			{
+				EffectControls* ctrls = eff->controls();
+				out["controls_tag"] = toStd(ctrls->nodeName());
+				populateControlsAndDefaults(ctrls, ctrls, controlsTag, defaultMap);
+			}
+			delete eff;
+		}
+
+		if (yamlSnippet)
+		{
+			// Collect non-blob parameters, filtering sync bookkeeping keys unless --all is passed
+			std::vector<std::pair<QString, QString>> entries;
 			for (const auto& [k, v] : defaultMap)
 			{
-				if (v.size() > 128) { continue; }
-				params[toStd(k)] = toStd(v);
-				if (++count >= 16 && !fullBlobs) { break; }
+				if (!fullBlobs && v.size() > 128) { continue; }
+				if (!allSnippet && isSecondarySyncParam(k)) { continue; }
+				entries.emplace_back(k, v);
 			}
-			if (params.size() > 0) { snippet["params"] = params; }
-		}
-		else
-		{
-			YAML::Node effEntry(YAML::NodeType::Map);
-			effEntry["name"] = info.descriptor->name;
-			effEntry["on"] = true;
-			effEntry["wet"] = 1.0;
-			if (!controlsTag.isEmpty())
+			if (minimalSnippet && entries.size() > 16)
 			{
-				YAML::Node ctrl(YAML::NodeType::Map);
-				ctrl["tag"] = toStd(controlsTag);
-				YAML::Node attrs(YAML::NodeType::Map);
-				int count = 0;
-				for (const auto& [k, v] : defaultMap)
+				std::stable_sort(entries.begin(), entries.end(), [](const auto& a, const auto& b)
 				{
-					if (v.size() > 128) { continue; }
-					attrs[toStd(k)] = toStd(v);
-					if (++count >= 16 && !fullBlobs) { break; }
-				}
-				if (attrs.size() > 0) { ctrl["attrs"] = attrs; }
-				YAML::Node ctrlSeq(YAML::NodeType::Sequence);
-				ctrlSeq.push_back(ctrl);
-				effEntry["controls"] = ctrlSeq;
+					return snippetParamPriority(a.first) < snippetParamPriority(b.first);
+				});
+				entries.resize(16);
+				std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b)
+				{
+					return a.first < b.first;
+				});
 			}
-			YAML::Node effSeq(YAML::NodeType::Sequence);
-			effSeq.push_back(effEntry);
-			YAML::Node fxChainNode(YAML::NodeType::Map);
-			fxChainNode["enabled"] = true;
-			fxChainNode["effects"] = effSeq;
-			snippet["fx_chain"] = fxChainNode;
+
+			YAML::Node snippet(YAML::NodeType::Map);
+			if (info.descriptor->type == Plugin::Type::Instrument)
+			{
+				snippet["name"] = info.descriptor->displayName ? info.descriptor->displayName : info.descriptor->name;
+				snippet["type"] = "instrument";
+				snippet["instrument"] = info.descriptor->name;
+				snippet["vol"] = 75;
+				snippet["mixer_channel"] = 0;
+				YAML::Node params(YAML::NodeType::Map);
+				for (const auto& [k, v] : entries) { params[toStd(k)] = toStd(v); }
+				if (params.size() > 0) { snippet["params"] = params; }
+			}
+			else
+			{
+				YAML::Node effEntry(YAML::NodeType::Map);
+				effEntry["name"] = info.descriptor->name;
+				effEntry["on"] = true;
+				effEntry["wet"] = 1.0;
+				if (!controlsTag.isEmpty())
+				{
+					YAML::Node ctrl(YAML::NodeType::Map);
+					ctrl["tag"] = toStd(controlsTag);
+					YAML::Node attrs(YAML::NodeType::Map);
+					for (const auto& [k, v] : entries) { attrs[toStd(k)] = toStd(v); }
+					if (attrs.size() > 0) { ctrl["attrs"] = attrs; }
+					YAML::Node ctrlSeq(YAML::NodeType::Sequence);
+					ctrlSeq.push_back(ctrl);
+					effEntry["controls"] = ctrlSeq;
+				}
+				YAML::Node effSeq(YAML::NodeType::Sequence);
+				effSeq.push_back(effEntry);
+				YAML::Node fxChainNode(YAML::NodeType::Map);
+				fxChainNode["enabled"] = true;
+				fxChainNode["effects"] = effSeq;
+				snippet["fx_chain"] = fxChainNode;
+			}
+			resultOut = snippet;
+			return true;
 		}
-		writeOut(snippet, fmt);
+
+		resultOut = out;
+		return true;
+	};
+
+	if (args.size() == 1)
+	{
+		YAML::Node single;
+		QString errMsg;
+		const bool ok = describeSingle(args.first().trimmed().toLower(), single, errMsg);
+		Engine::destroy();
+		if (!ok)
+		{
+			QTextStream err(stderr);
+			err << "Error: " << errMsg << "\n";
+			return EXIT_FAILURE;
+		}
+		writeOut(single, fmt);
 		return EXIT_SUCCESS;
 	}
 
-	writeOut(out, fmt);
+	YAML::Node multi(YAML::NodeType::Map);
+	YAML::Node seq(YAML::NodeType::Sequence);
+	for (const QString& rawName : args)
+	{
+		YAML::Node item;
+		QString errMsg;
+		if (!describeSingle(rawName.trimmed().toLower(), item, errMsg))
+		{
+			Engine::destroy();
+			QTextStream err(stderr);
+			err << "Error: " << errMsg << "\n";
+			return EXIT_FAILURE;
+		}
+		seq.push_back(item);
+	}
+	Engine::destroy();
+	multi[yamlSnippet ? "snippets" : "plugins"] = seq;
+	writeOut(multi, fmt);
 	return EXIT_SUCCESS;
 }
 
@@ -2324,6 +2468,7 @@ int CodepositorCli::cmdSynth(const QStringList& rawArgs)
 	const QString flStr = takeOptionValue(args, QStringLiteral("--fade-loop"));
 	opts.bytebeatMode = takeFlag(args, QStringLiteral("--bytebeat"));
 	if (takeFlag(args, QStringLiteral("--no-normalize"))) { opts.normalize = false; }
+	if (!rejectUnknownFlags(args, QStringLiteral("synth"))) { return EXIT_FAILURE; }
 
 	if (!durStr.isEmpty()) { opts.durationSec = durStr.toDouble(); }
 	if (!srStr.isEmpty()) { opts.sampleRate = srStr.toInt(); }
@@ -2378,6 +2523,7 @@ int CodepositorCli::cmdIndex(const QStringList& rawArgs)
 	const bool rebuild = takeFlag(args, QStringLiteral("--rebuild"));
 	const QString projectDir = takeOptionValue(args, QStringLiteral("--project"), QStringLiteral("-p"));
 	const QString factoryOut = takeOptionValue(args, QStringLiteral("--factory-out"));
+	if (!rejectUnknownFlags(args, QStringLiteral("index"))) { return EXIT_FAILURE; }
 
 	if (!factoryOut.isEmpty())
 	{
@@ -2457,6 +2603,7 @@ int CodepositorCli::cmdSearchAssets(const QStringList& rawArgs)
 	const QString limitStr = takeOptionValue(args, QStringLiteral("--limit"), QStringLiteral("-l"));
 	if (!limitStr.isEmpty()) { q.limit = limitStr.toInt(); }
 	const QString proj = takeOptionValue(args, QStringLiteral("--project"), QStringLiteral("-p"));
+	if (!rejectUnknownFlags(args, QStringLiteral("search-assets"))) { return EXIT_FAILURE; }
 	if (q.query.isEmpty() && !args.isEmpty()) { q.query = args.first(); }
 
 	const auto hits = AssetIndex::searchAssets(q, proj.isEmpty() ? QDir::currentPath() : proj);
@@ -2501,6 +2648,7 @@ int CodepositorCli::cmdRender(const QStringList& rawArgs)
 	const QString brStr = takeOptionValue(args, QStringLiteral("--bitrate"), QStringLiteral("-b"));
 	const bool stemsMode = takeFlag(args, QStringLiteral("--stems"));
 	const bool floatDepth = takeFlag(args, QStringLiteral("--float"), QStringLiteral("-a"));
+	if (!rejectUnknownFlags(args, QStringLiteral("render"))) { return EXIT_FAILURE; }
 
 	const QString inputPath = args.isEmpty() ? QDir::currentPath() : args.first();
 	if (outputPath.isEmpty())
@@ -2585,6 +2733,7 @@ int CodepositorCli::cmdMixReport(const QStringList& rawArgs)
 	const OutputFormat fmt = extractFormat(args);
 	const QString barsSpec = takeOptionValue(args, QStringLiteral("--bars"));
 	const QString prerollSpec = takeOptionValue(args, QStringLiteral("--preroll"));
+	if (!rejectUnknownFlags(args, QStringLiteral("mix-report"))) { return EXIT_FAILURE; }
 	const QString projectDir = args.isEmpty() ? QDir::currentPath() : args.first();
 
 	QTemporaryDir tmpDir;
@@ -2683,6 +2832,7 @@ int CodepositorCli::cmdAnalyze(const QStringList& rawArgs)
 	const QString fromStr = takeOptionValue(args, QStringLiteral("--from"));
 	const QString toStr = takeOptionValue(args, QStringLiteral("--to"));
 	const QString bpmStr = takeOptionValue(args, QStringLiteral("--bpm"));
+	if (!rejectUnknownFlags(args, QStringLiteral("analyze"))) { return EXIT_FAILURE; }
 	const double bpm = bpmStr.isEmpty() ? 0.0 : bpmStr.toDouble();
 
 	if (args.isEmpty())
@@ -2744,6 +2894,7 @@ int CodepositorCli::cmdAnalyzeRef(const QStringList& rawArgs)
 	const QString fromStr = takeOptionValue(args, QStringLiteral("--from"));
 	const QString toStr = takeOptionValue(args, QStringLiteral("--to"));
 	const QString bpmStr = takeOptionValue(args, QStringLiteral("--bpm"));
+	if (!rejectUnknownFlags(args, QStringLiteral("analyze-ref"))) { return EXIT_FAILURE; }
 	const double bpm = bpmStr.isEmpty() ? 0.0 : bpmStr.toDouble();
 
 	if (args.isEmpty())
@@ -2848,6 +2999,7 @@ int CodepositorCli::cmdMatchAssets(const QStringList& rawArgs)
 	const QString toStr = takeOptionValue(args, QStringLiteral("--to"));
 	const QString bpmStr = takeOptionValue(args, QStringLiteral("--bpm"));
 	const QString proj = takeOptionValue(args, QStringLiteral("--project"), QStringLiteral("-p"));
+	if (!rejectUnknownFlags(args, QStringLiteral("match-assets"))) { return EXIT_FAILURE; }
 
 	if (args.isEmpty())
 	{
@@ -2905,6 +3057,7 @@ int CodepositorCli::cmdCompare(const QStringList& rawArgs)
 	const QString refFromStr = takeOptionValue(args, QStringLiteral("--ref-from"));
 	const QString refToStr = takeOptionValue(args, QStringLiteral("--ref-to"));
 	const QString bpmStr = takeOptionValue(args, QStringLiteral("--bpm"));
+	if (!rejectUnknownFlags(args, QStringLiteral("compare"))) { return EXIT_FAILURE; }
 	const double bpm = bpmStr.isEmpty() ? 0.0 : bpmStr.toDouble();
 
 	if (args.size() < 2)
