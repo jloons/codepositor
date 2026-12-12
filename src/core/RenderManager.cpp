@@ -82,8 +82,8 @@ void RenderManager::renderNextTrack()
 			track->setMuted(track != renderTrack);
 		}
 
-		// for multi-render, prefix each output file with a different number
-		int trackNum = m_tracksToRender.size() + 1;
+		// for multi-render, prefix each output file in ascending 1..N order
+		const int trackNum = static_cast<int>(m_unmuted.size() - m_tracksToRender.size());
 
 		const QString outFile = pathForTrack(renderTrack, trackNum);
 		QString stemSlug;
@@ -133,9 +133,10 @@ void RenderManager::renderTracks()
 		}
 	}
 
-	// copy the list of unmuted tracks into our rendering queue.
-	// we need to remember which tracks were unmuted to restore state at the end.
+	// copy the list of unmuted tracks into our rendering queue in reverse order
+	// so pop_back() renders tracks in ascending 1..N order.
 	m_tracksToRender = m_unmuted;
+	std::reverse(m_tracksToRender.begin(), m_tracksToRender.end());
 
 	renderNextTrack();
 }

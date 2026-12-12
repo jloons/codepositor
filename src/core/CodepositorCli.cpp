@@ -40,6 +40,7 @@
 #include <QProcess>
 #include <QTemporaryDir>
 #include <QTextStream>
+#include <QThread>
 
 #include <sndfile.h>
 #include <yaml-cpp/yaml.h>
@@ -522,6 +523,8 @@ struct RenderSyncOptions
 	ProjectRenderer::ExportFileFormat format = ProjectRenderer::ExportFileFormat::Wave;
 	OutputSettings settings{44100, 192, OutputSettings::BitDepth::Depth16Bit, OutputSettings::StereoMode::JointStereo};
 	bool stemsMode = false;
+	bool uniformLength = true; // align stem length to full project length when --bars is not specified
+	int jobs = 0; // 0 = auto parallel workers, 1 = sequential in-process
 	QString barsSpec;
 	QString prerollSpec;
 	QString tracksFilter;
@@ -657,6 +660,15 @@ RenderSyncResult renderProjectSync(const RenderSyncOptions& ro)
 			trimPrerollSec = static_cast<double>(actualPreroll) * beatsPerBar * (60.0 / bpm);
 		}
 	}
+	else if (ro.uniformLength && (ro.stemsMode || !ro.stemsOutputDir.isEmpty()))
+	{
+		// Lock render end to full project length before muting individual tracks so all stems align in length
+		song->updateLength();
+		const bar_t fullBars = std::max<bar_t>(1, song->length());
+		auto& tl = song->getTimeline(Song::PlayMode::Song);
+		tl.setLoopPoints(TimePos(0, 0), TimePos(fullBars, 0));
+		song->setRenderBetweenMarkers(true);
+	}
 
 	if (ro.stemsMode)
 	{
@@ -712,6 +724,213 @@ RenderSyncResult renderProjectSync(const RenderSyncOptions& ro)
 		{
 			res.warnings.append(QStringLiteral("--preroll trimming is only applied to WAV output; non-WAV output includes preroll bars"));
 		}
+	}
+
+	res.ok = true;
+	return res;
+}
+
+//! Run parallel subprocess workers for multi-stem rendering (render --stems or mix-report)
+//! when jobs != 1 and input is a Codepositor YAML project with multiple renderable tracks.
+RenderSyncResult renderProjectParallelIfEligible(const RenderSyncOptions& ro)
+{
+	const bool wantsStems = ro.stemsMode || !ro.stemsOutputDir.isEmpty();
+	const int requestedJobs = ro.jobs;
+	const int hwThreads = std::max(1, QThread::idealThreadCount());
+	const int effectiveJobs = (requestedJobs > 0) ? requestedJobs : hwThreads;
+
+	if (!wantsStems || effectiveJobs <= 1 || !ProjectYamlFormat::isProjectPath(ro.inputPath))
+	{
+		return renderProjectSync(ro);
+	}
+
+	const ProjectSummary summary = ProjectYamlFormat::inspectProject(ro.inputPath);
+	if (!summary.ok)
+	{
+		return renderProjectSync(ro); // preserve exact compile error handling
+	}
+
+	// Collect unmuted renderable track slugs in ascending order
+	std::set<QString> keepFilter;
+	if (!ro.tracksFilter.isEmpty())
+	{
+		for (const QString& part : ro.tracksFilter.split(QLatin1Char(','), Qt::SkipEmptyParts))
+		{
+			keepFilter.insert(part.trimmed().toLower());
+		}
+	}
+
+	QStringList targetSlugs;
+	for (const auto& t : summary.tracks)
+	{
+		if (t.muted || (t.type != QStringLiteral("instrument") && t.type != QStringLiteral("sample")))
+		{
+			continue;
+		}
+		if (!keepFilter.empty())
+		{
+			const QString fSlug = t.slug.toLower();
+			const QString pSlug = MusicalNotation::slugify(t.name).toLower();
+			const QString nLow = t.name.toLower();
+			if (keepFilter.count(fSlug) == 0 && keepFilter.count(pSlug) == 0 && keepFilter.count(nLow) == 0)
+			{
+				continue;
+			}
+		}
+		targetSlugs.append(t.slug);
+	}
+
+	const int totalTasks = targetSlugs.size() + (ro.stemsMode ? 0 : 1);
+	if (totalTasks <= 1)
+	{
+		return renderProjectSync(ro);
+	}
+
+	RenderSyncResult res;
+	for (const auto& d : summary.diagnostics)
+	{
+		if (d.severity == YamlDiagnostic::Severity::Warning)
+		{
+			res.warnings.append(QStringLiteral("%1: %2").arg(d.file, d.message));
+		}
+	}
+
+	const QString stemsDir = ro.stemsMode ? ro.outputPath : ro.stemsOutputDir;
+	QDir().mkpath(stemsDir);
+	if (!ro.stemsMode)
+	{
+		QDir().mkpath(QFileInfo(ro.outputPath).absolutePath());
+	}
+
+	const QString ext = ProjectRenderer::getFileExtensionFromFormat(ro.format);
+	QString effectiveBars = ro.barsSpec;
+	if (effectiveBars.isEmpty() && ro.uniformLength && summary.lengthBars > 0)
+	{
+		effectiveBars = QStringLiteral("1-%1").arg(summary.lengthBars);
+	}
+
+	QString audioFmtOpt = ext;
+	if (audioFmtOpt.startsWith(QLatin1Char('.'))) { audioFmtOpt.remove(0, 1); }
+
+	struct WorkerJob
+	{
+		QString slug; // empty for master
+		QString outFile;
+		QStringList cliArgs;
+	};
+	std::vector<WorkerJob> queue;
+
+	auto buildBaseArgs = [&](const QString& outFile, const QString& trackSlug, bool useBars) -> QStringList
+	{
+		QStringList a;
+		a << QStringLiteral("render") << ro.inputPath << QStringLiteral("-o") << outFile
+		  << QStringLiteral("-f") << audioFmtOpt
+		  << QStringLiteral("-s") << QString::number(ro.settings.getSampleRate())
+		  << QStringLiteral("-b") << QString::number(ro.settings.bitrate())
+		  << QStringLiteral("--jobs") << QStringLiteral("1");
+		if (ro.settings.getBitDepth() == OutputSettings::BitDepth::Depth32Bit)
+		{
+			a << QStringLiteral("--float");
+		}
+		if (useBars && !effectiveBars.isEmpty())
+		{
+			a << QStringLiteral("--bars") << effectiveBars;
+		}
+		else if (!useBars && !ro.barsSpec.isEmpty())
+		{
+			a << QStringLiteral("--bars") << ro.barsSpec;
+		}
+		if (!ro.prerollSpec.isEmpty())
+		{
+			a << QStringLiteral("--preroll") << ro.prerollSpec;
+		}
+		if (!trackSlug.isEmpty())
+		{
+			a << QStringLiteral("--tracks") << trackSlug;
+		}
+		return a;
+	};
+
+	if (!ro.stemsMode)
+	{
+		queue.push_back(WorkerJob{QString(), ro.outputPath, buildBaseArgs(ro.outputPath, QString(), false)});
+	}
+	for (const QString& slug : targetSlugs)
+	{
+		const QString stemFile = QDir(stemsDir).filePath(slug + ext);
+		queue.push_back(WorkerJob{slug, stemFile, buildBaseArgs(stemFile, slug, true)});
+		res.renderedStems.push_back({slug, stemFile});
+	}
+
+	const QString selfBin = QCoreApplication::applicationFilePath();
+	const int maxParallel = std::min<int>(effectiveJobs, static_cast<int>(queue.size()));
+
+	std::size_t nextIdx = 0;
+	int activeCount = 0;
+	bool failed = false;
+	QString firstErr;
+	QEventLoop loop;
+	std::vector<std::unique_ptr<QProcess>> procs(queue.size());
+
+	std::function<void()> launchMore = [&]()
+	{
+		while (!failed && activeCount < maxParallel && nextIdx < queue.size())
+		{
+			const std::size_t idx = nextIdx++;
+			auto proc = std::make_unique<QProcess>();
+			QProcess* rawProc = proc.get();
+			procs[idx] = std::move(proc);
+			++activeCount;
+
+			QObject::connect(rawProc,
+				static_cast<void(QProcess::*)(int, QProcess::ExitStatus)>(&QProcess::finished),
+				[&, rawProc](int exitCode, QProcess::ExitStatus status)
+				{
+					--activeCount;
+					if (status != QProcess::NormalExit || exitCode != 0)
+					{
+						if (!failed)
+						{
+							failed = true;
+							const QString errTxt = QString::fromUtf8(rawProc->readAllStandardError()).trimmed();
+							firstErr = errTxt.isEmpty()
+								? QStringLiteral("Stem render worker exited with code %1").arg(exitCode)
+								: errTxt;
+						}
+					}
+					if (!failed && nextIdx < queue.size())
+					{
+						launchMore();
+					}
+					else if (activeCount == 0)
+					{
+						loop.quit();
+					}
+				});
+
+			QObject::connect(rawProc, &QProcess::errorOccurred, [&, rawProc](QProcess::ProcessError)
+			{
+				if (rawProc->state() == QProcess::NotRunning && !failed)
+				{
+					failed = true;
+					firstErr = QStringLiteral("Failed to launch render worker process: ") + rawProc->errorString();
+					--activeCount;
+					if (activeCount == 0) { loop.quit(); }
+				}
+			});
+
+			rawProc->start(selfBin, queue[idx].cliArgs);
+		}
+	};
+
+	launchMore();
+	if (activeCount > 0) { loop.exec(); }
+
+	if (failed)
+	{
+		res.ok = false;
+		res.error = firstErr;
+		return res;
 	}
 
 	res.ok = true;
@@ -2630,6 +2849,9 @@ int CodepositorCli::cmdRender(const QStringList& rawArgs)
 			<< "  --preroll <bars>           Preroll bars before --bars start (e.g. 1b), trimmed from WAV\n"
 			<< "  --tracks <slug1,slug2>     Render only matching track slugs (or names)\n"
 			<< "  --stems                    Export one file per track named <slug>.<ext>\n"
+			<< "  --uniform-length           Align all stems to full project length (default with --stems)\n"
+			<< "  --no-uniform-length        Stop each stem after its own last clip\n"
+			<< "  -j, --jobs <n>             Parallel worker processes for --stems (default: auto; 1 = sequential)\n"
 			<< "  -f, --audio-format <ext>   Override audio format (wav, flac, ogg, mp3)\n"
 			<< "  -s, --samplerate <hz>      Sample rate (default: 44100)\n"
 			<< "  -b, --bitrate <kbps>       Bitrate for compressed formats (default: 192)\n"
@@ -2647,6 +2869,9 @@ int CodepositorCli::cmdRender(const QStringList& rawArgs)
 	const QString srStr = takeOptionValue(args, QStringLiteral("--samplerate"), QStringLiteral("-s"));
 	const QString brStr = takeOptionValue(args, QStringLiteral("--bitrate"), QStringLiteral("-b"));
 	const bool stemsMode = takeFlag(args, QStringLiteral("--stems"));
+	const bool uniformFlag = takeFlag(args, QStringLiteral("--uniform-length"));
+	const bool noUniformFlag = takeFlag(args, QStringLiteral("--no-uniform-length"));
+	const QString jobsStr = takeOptionValue(args, QStringLiteral("--jobs"), QStringLiteral("-j"));
 	const bool floatDepth = takeFlag(args, QStringLiteral("--float"), QStringLiteral("-a"));
 	if (!rejectUnknownFlags(args, QStringLiteral("render"))) { return EXIT_FAILURE; }
 
@@ -2675,11 +2900,13 @@ int CodepositorCli::cmdRender(const QStringList& rawArgs)
 	ro.format = exportFmt;
 	ro.settings = os;
 	ro.stemsMode = stemsMode;
+	ro.uniformLength = noUniformFlag ? false : (uniformFlag || stemsMode);
+	ro.jobs = jobsStr.isEmpty() ? 0 : std::max(1, jobsStr.toInt());
 	ro.barsSpec = barsSpec;
 	ro.prerollSpec = prerollSpec;
 	ro.tracksFilter = tracksFilter;
 
-	const RenderSyncResult res = renderProjectSync(ro);
+	const RenderSyncResult res = renderProjectParallelIfEligible(ro);
 	if (!res.ok)
 	{
 		QTextStream err(stderr);
@@ -2725,14 +2952,15 @@ int CodepositorCli::cmdMixReport(const QStringList& rawArgs)
 	if (wantHelp(args))
 	{
 		QTextStream out(stdout);
-		out << "Usage: codepositor mix-report [project-dir] [--bars START-END] [--preroll 1b]\n"
-			<< "Render master mix and every track stem in one command and report loudness, peaks, clipping, EQ centroid & stereo width.\n";
+		out << "Usage: codepositor mix-report [project-dir] [--bars START-END] [--preroll 1b] [--jobs N]\n"
+			<< "Render master mix and every track stem in parallel and report loudness, peaks, clipping, EQ centroid & stereo width.\n";
 		return EXIT_SUCCESS;
 	}
 
 	const OutputFormat fmt = extractFormat(args);
 	const QString barsSpec = takeOptionValue(args, QStringLiteral("--bars"));
 	const QString prerollSpec = takeOptionValue(args, QStringLiteral("--preroll"));
+	const QString jobsStr = takeOptionValue(args, QStringLiteral("--jobs"), QStringLiteral("-j"));
 	if (!rejectUnknownFlags(args, QStringLiteral("mix-report"))) { return EXIT_FAILURE; }
 	const QString projectDir = args.isEmpty() ? QDir::currentPath() : args.first();
 
@@ -2756,10 +2984,12 @@ int CodepositorCli::cmdMixReport(const QStringList& rawArgs)
 	masterOpts.format = ProjectRenderer::ExportFileFormat::Wave;
 	masterOpts.settings = os;
 	masterOpts.stemsMode = false;
+	masterOpts.uniformLength = true;
+	masterOpts.jobs = jobsStr.isEmpty() ? 0 : std::max(1, jobsStr.toInt());
 	masterOpts.barsSpec = barsSpec;
 	masterOpts.prerollSpec = prerollSpec;
 
-	const RenderSyncResult masterRes = renderProjectSync(masterOpts);
+	const RenderSyncResult masterRes = renderProjectParallelIfEligible(masterOpts);
 	if (!masterRes.ok)
 	{
 		QTextStream err(stderr);
