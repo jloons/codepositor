@@ -92,7 +92,6 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: codepositor-linux-x86_64-appimage
-          archive: false
           path: build/codepositor-*.AppImage
       - name: Trim ccache and print statistics
         run: |
@@ -177,7 +176,6 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: codepositor-linux-arm64-appimage
-          archive: false
           path: build/codepositor-*.AppImage
       - name: Trim ccache and print statistics
         run: |
@@ -271,7 +269,6 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: codepositor-macos-${{ matrix.arch }}-dmg
-          archive: false
           path: build/codepositor-*.dmg
       - name: Trim ccache and print statistics
         run: |
@@ -357,7 +354,6 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: codepositor-windows-mingw64-exe
-          archive: false
           path: build/codepositor-*-win64.exe
       - name: Trim ccache and print statistics
         run: |
@@ -445,7 +441,6 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: codepositor-windows-msvc-x64-exe
-          archive: false
           path: build/codepositor-*-win64.exe
       - name: Trim ccache and print statistics
         run: |
@@ -513,7 +508,6 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: codepositor-windows-arm64-exe
-          archive: false
           path: build/codepositor-*-arm64.exe
       - name: Trim ccache and print statistics
         run: |

@@ -144,9 +144,13 @@ file(REMOVE "${APP}/apprun-hooks/README.md")
 
 # Prefer a hard-copy of .DirIcon over appimagetool's symlinking
 # 256x256 default for Cinnamon Desktop https://forums.linuxmint.com/viewtopic.php?p=2585952
-file(COPY "${APP}/usr/share/icons/hicolor/256x256/apps/${lmms}.png" DESTINATION "${APP}")
-file(RENAME "${APP}/${lmms}.png" "${APP}/.DirIcon")
-file(COPY "${APP}/usr/share/icons/hicolor/256x256/apps/${lmms}.png" DESTINATION "${APP}")
+set(_icon_name "lmms")
+if(EXISTS "${APP}/usr/share/icons/hicolor/256x256/apps/${lmms}.png")
+	set(_icon_name "${lmms}")
+endif()
+file(COPY "${APP}/usr/share/icons/hicolor/256x256/apps/${_icon_name}.png" DESTINATION "${APP}")
+file(RENAME "${APP}/${_icon_name}.png" "${APP}/.DirIcon")
+file(COPY "${APP}/usr/share/icons/hicolor/256x256/apps/${_icon_name}.png" DESTINATION "${APP}")
 
 # Inform linuxdeploy-plugin-qt about wayland plugin
 set(ENV{EXTRA_PLATFORM_PLUGINS} "libqwayland-generic.so")
@@ -167,7 +171,7 @@ execute_process(COMMAND "${LINUXDEPLOY_BIN}"
 	COMMAND_ERROR_IS_FATAL ANY)
 
 # Remove svg ambitiously placed by linuxdeploy
-file(REMOVE "${APP}/${lmms}.svg")
+file(REMOVE "${APP}/${_icon_name}.svg")
 
 # Remove libraries that are normally system-provided
 file(GLOB EXCLUDE_LIBS
