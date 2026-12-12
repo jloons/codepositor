@@ -66,16 +66,37 @@ if [[ -d "${APPDIR}/usr/lib/codepositor" ]]; then
 	done
 fi
 
-# Copy essential Qt platform & image plugins when present
+# Copy essential Qt platform, Wayland/XCB, style & image plugins when present
 if command -v qmake >/dev/null 2>&1; then
 	QT_PLUGINS="$(qmake -query QT_INSTALL_PLUGINS)"
-	for pdir in platforms imageformats iconengines; do
+	for pdir in platforms xcbglintegrations wayland-shell-integration \
+		wayland-graphics-integration-client wayland-decoration-client \
+		imageformats iconengines styles; do
 		if [[ -d "${QT_PLUGINS}/${pdir}" ]]; then
 			mkdir -p "${APPDIR}/usr/plugins/${pdir}"
 			cp -a "${QT_PLUGINS}/${pdir}/." "${APPDIR}/usr/plugins/${pdir}/"
 		fi
 	done
 fi
+
+# Bundle dependencies of copied Qt plugins (e.g. libQt5XcbQpa, libQt5WaylandClient, libQt5DBus)
+if [[ -d "${APPDIR}/usr/plugins" ]]; then
+	find "${APPDIR}/usr/plugins" -name '*.so*' -type f | while read -r qplug; do
+		copy_deps "${qplug}"
+	done
+fi
+
+# Second pass over bundled shared libraries so transitive Qt/audio deps are self-contained
+find "${LIB_DEST}" -maxdepth 1 -name '*.so*' -type f | while read -r blib; do
+	copy_deps "${blib}"
+done
+
+# Pin Qt's plugin lookup exclusively to the bundled AppDir plugins so host Qt versions cannot be mixed
+cat > "${APPDIR}/usr/bin/qt.conf" <<'EOF'
+[Paths]
+Prefix = ..
+Plugins = plugins
+EOF
 
 # Create clean wrapper launchers so LD_LIBRARY_PATH, QT_PLUGIN_PATH, and data/plugin paths resolve portably
 mkdir -p "${APPDIR}/bin"
@@ -84,8 +105,9 @@ cat > "${APPDIR}/bin/codepositor" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export LD_LIBRARY_PATH="${ROOT}/usr/lib:${LD_LIBRARY_PATH:-}"
-export QT_PLUGIN_PATH="${ROOT}/usr/plugins:${QT_PLUGIN_PATH:-}"
+export LD_LIBRARY_PATH="${ROOT}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+export QT_PLUGIN_PATH="${ROOT}/usr/plugins"
+unset QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE
 export CODEPOSITOR_DATA_DIR="${ROOT}/usr/share/codepositor"
 export CODEPOSITOR_PLUGIN_DIR="${ROOT}/usr/lib/codepositor"
 exec "${ROOT}/usr/bin/codepositor" "$@"
@@ -95,8 +117,9 @@ cat > "${APPDIR}/bin/codepositor-studio" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export LD_LIBRARY_PATH="${ROOT}/usr/lib:${LD_LIBRARY_PATH:-}"
-export QT_PLUGIN_PATH="${ROOT}/usr/plugins:${QT_PLUGIN_PATH:-}"
+export LD_LIBRARY_PATH="${ROOT}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+export QT_PLUGIN_PATH="${ROOT}/usr/plugins"
+unset QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE
 export CODEPOSITOR_DATA_DIR="${ROOT}/usr/share/codepositor"
 export CODEPOSITOR_PLUGIN_DIR="${ROOT}/usr/lib/codepositor"
 exec "${ROOT}/usr/bin/codepositor-studio" "$@"

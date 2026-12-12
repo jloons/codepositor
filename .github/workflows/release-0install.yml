@@ -148,7 +148,8 @@ jobs:
 
           if [[ -n "${GPG_PRIVATE_KEY}" && -n "${GPG_KEY_ID}" ]]; then
             echo "${GPG_PRIVATE_KEY}" | gpg --batch --import
-            GPG_FPR="$(gpg --batch --with-colons --fingerprint "${GPG_KEY_ID}" | awk -F: '$1 == "fpr" { print $10; exit }')"
+            GPG_FPR="$(gpg --batch --with-colons --fingerprint "${GPG_KEY_ID}" \
+              | awk -F: '$1 == "fpr" { print $10; exit }')"
             KEY_FILE="${GPG_FPR:-${GPG_KEY_ID}}"
             gpg --armor --export "${GPG_KEY_ID}" > "site/${KEY_FILE}.gpg"
             SIG_B64="$(gpg --batch --yes --detach-sign --default-key "${GPG_KEY_ID}" \
