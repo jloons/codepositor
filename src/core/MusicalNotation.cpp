@@ -566,6 +566,32 @@ bool MusicalNotation::isNoteInScale(int midiKey, const ScaleSpec& spec)
 	return std::find(spec.intervals.begin(), spec.intervals.end(), rel) != spec.intervals.end();
 }
 
+bool MusicalNotation::preferFlatsForScale(const ScaleSpec& spec)
+{
+	if (spec.rootName.contains(QLatin1Char('b'))) { return true; }
+	if (spec.rootName.contains(QLatin1Char('#'))) { return false; }
+
+	const QString mode = spec.scaleName.trimmed().toLower();
+	int majorOffset = 0; // semitones from mode tonic up to relative major tonic
+	if (mode == QStringLiteral("minor") || mode == QStringLiteral("aeolian")
+		|| mode == QStringLiteral("natural_minor") || mode == QStringLiteral("harmonic_minor")
+		|| mode == QStringLiteral("melodic_minor") || mode == QStringLiteral("pentatonic_minor")
+		|| mode == QStringLiteral("blues"))
+	{
+		majorOffset = 3;
+	}
+	else if (mode == QStringLiteral("dorian")) { majorOffset = 10; }
+	else if (mode == QStringLiteral("phrygian")) { majorOffset = 8; }
+	else if (mode == QStringLiteral("lydian")) { majorOffset = 7; }
+	else if (mode == QStringLiteral("mixolydian")) { majorOffset = 5; }
+	else if (mode == QStringLiteral("locrian")) { majorOffset = 1; }
+
+	const int relMajPc = (spec.rootPitchClass + majorOffset) % 12;
+	// Flat major key signatures on the circle of fifths: F(5), Bb(10), Eb(3), Ab(8), Db(1), Gb(6)
+	return relMajPc == 5 || relMajPc == 10 || relMajPc == 3
+		|| relMajPc == 8 || relMajPc == 1 || relMajPc == 6;
+}
+
 namespace
 {
 

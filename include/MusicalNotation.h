@@ -127,6 +127,9 @@ public:
 	//! Check whether a MIDI key belongs to a scale
 	static bool isNoteInScale(int midiKey, const ScaleSpec& spec);
 
+	//! Return true if the given scale/mode conventionally uses flats (e.g. C minor, F major, G minor, C dorian)
+	static bool preferFlatsForScale(const ScaleSpec& spec);
+
 	//! Parse a chord symbol (e.g., "Cmaj7", "F#m", "Dm9", "A7b9", "A7alt", "G7/B") and compute notes
 	static std::optional<ChordSpec> parseChord(const QString& expr, int octave = 4, int inversion = 0);
 

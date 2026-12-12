@@ -185,6 +185,22 @@ QJsonValue yamlToJsonValue(const YAML::Node& node)
 	return QJsonValue::Null;
 }
 
+YAML::Node cleanFloatNode(double v, int maxDecimals = 4)
+{
+	if (!std::isfinite(v)) { return YAML::Node(0); }
+	const double scale = std::pow(10.0, maxDecimals);
+	double rounded = std::round(v * scale) / scale;
+	if (rounded == 0.0) { rounded = 0.0; }
+	QString s = QString::number(rounded, 'f', maxDecimals);
+	if (s.contains(QLatin1Char('.')))
+	{
+		while (s.endsWith(QLatin1Char('0'))) { s.chop(1); }
+		if (s.endsWith(QLatin1Char('.'))) { s.chop(1); }
+	}
+	if (s == QStringLiteral("-0")) { s = QStringLiteral("0"); }
+	return YAML::Load(u8str(s));
+}
+
 YAML::Node scalarFromAttr(const QString& val)
 {
 	bool okInt = false;
@@ -192,10 +208,10 @@ YAML::Node scalarFromAttr(const QString& val)
 	if (okInt) { return YAML::Node(static_cast<long long>(iv)); }
 	bool okDbl = false;
 	const double dv = val.toDouble(&okDbl);
-	if (okDbl && !val.isEmpty() && !val.startsWith(QLatin1Char('0')) && val != QStringLiteral("inf")
-		&& val != QStringLiteral("nan"))
+	if (okDbl && !val.isEmpty() && !(val.size() > 1 && val.startsWith(QLatin1Char('0')) && val[1] != QLatin1Char('.'))
+		&& val != QStringLiteral("inf") && val != QStringLiteral("nan"))
 	{
-		return YAML::Node(dv);
+		return cleanFloatNode(dv, 4);
 	}
 	return YAML::Node(u8str(val));
 }
@@ -2145,7 +2161,7 @@ YamlCompileResult ProjectYamlFormat::compileProject(const QString& projectPath, 
 
 		// Optional harmonic scale check (with exact clip file path & offending notes)
 		const bool preferFlats = projectScale.has_value()
-			&& (projectScale->rootName.contains(QLatin1Char('b')) || projectScale->rootName == QStringLiteral("F"));
+			&& MusicalNotation::preferFlatsForScale(*projectScale);
 		for (QDomElement clip = tEl.firstChildElement(QStringLiteral("midiclip"));
 			!clip.isNull();
 			clip = clip.nextSiblingElement(QStringLiteral("midiclip")))

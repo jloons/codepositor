@@ -101,10 +101,30 @@ std::string toStd(const QString& s)
 	return std::string(b.constData(), static_cast<std::size_t>(b.size()));
 }
 
-double round2(double v)
+YAML::Node roundN(double v, int decimals)
 {
-	const double r = std::round(v * 100.0) / 100.0;
-	return (r == 0.0) ? 0.0 : r; // avoid -0.0
+	if (!std::isfinite(v)) { return YAML::Node(0); }
+	const double scale = std::pow(10.0, decimals);
+	double r = std::round(v * scale) / scale;
+	if (r == 0.0) { r = 0.0; }
+	QString s = QString::number(r, 'f', decimals);
+	if (s.contains(QLatin1Char('.')))
+	{
+		while (s.endsWith(QLatin1Char('0'))) { s.chop(1); }
+		if (s.endsWith(QLatin1Char('.'))) { s.chop(1); }
+	}
+	if (s == QStringLiteral("-0")) { s = QStringLiteral("0"); }
+	return YAML::Load(toStd(s));
+}
+
+YAML::Node round2(double v)
+{
+	return roundN(v, 2);
+}
+
+YAML::Node round4(double v)
+{
+	return roundN(v, 4);
 }
 
 OutputFormat extractFormat(QStringList& args)
@@ -1989,7 +2009,7 @@ int CodepositorCli::cmdTheory(const QStringList& rawArgs)
 		}
 
 		const auto notes = MusicalNotation::scaleNotes(*spec, minOct, maxOct);
-		const bool preferFlats = spec->rootName.contains(QLatin1Char('b')) || spec->rootName == QStringLiteral("F");
+		const bool preferFlats = MusicalNotation::preferFlatsForScale(*spec);
 
 		YAML::Node out(YAML::NodeType::Map);
 		out["scale"] = toStd(spec->rootName + QLatin1Char(' ') + spec->scaleName);
@@ -2485,10 +2505,10 @@ int CodepositorCli::cmdDescribePlugin(const QStringList& rawArgs)
 				YAML::Node mn(YAML::NodeType::Map);
 				if (!paramKey.isEmpty()) { mn["param"] = toStd(paramKey); }
 				if (!m->displayName().isEmpty()) { mn["label"] = toStd(m->displayName()); }
-				mn["min"] = m->minValue<float>();
-				mn["max"] = m->maxValue<float>();
-				mn["step"] = m->step<float>();
-				mn["default"] = m->initValue<float>();
+				mn["min"] = round4(m->minValue<float>());
+				mn["max"] = round4(m->maxValue<float>());
+				mn["step"] = round4(m->step<float>());
+				mn["default"] = round4(m->initValue<float>());
 				if (m->isScaleLogarithmic()) { mn["scale"] = "log"; }
 
 				if (auto* cb = dynamic_cast<ComboBoxModel*>(m))
@@ -3053,8 +3073,13 @@ int CodepositorCli::cmdAnalyze(const QStringList& rawArgs)
 	if (wantHelp(args))
 	{
 		QTextStream out(stdout);
-		out << "Usage: codepositor analyze <audio-file|project-dir> [--from T] [--to T] [--bpm N]\n"
-			<< "Analyze loudness, clipping, 7-band EQ, spectral centroid, stereo width & decay.\n";
+		out << "Usage: codepositor analyze <audio-file|project-dir> [options...]\n"
+			<< "Options:\n"
+			<< "  --from T             Start time (seconds, MM:SS, or bar:beat with --bpm)\n"
+			<< "  --to T               End time\n"
+			<< "  --bpm N              Tempo for bar-based ranges (auto-detected if project.yaml is present)\n"
+			<< "  --sections R1,R2,... Comma-separated start-end ranges (e.g. 0-9.4,9.4-28.2,28.2-49.4)\n"
+			<< "  --bars-grid <dur>    Slice entire audio into equal bar windows (e.g. 4b) using --bpm\n";
 		return EXIT_SUCCESS;
 	}
 
@@ -3062,15 +3087,18 @@ int CodepositorCli::cmdAnalyze(const QStringList& rawArgs)
 	const QString fromStr = takeOptionValue(args, QStringLiteral("--from"));
 	const QString toStr = takeOptionValue(args, QStringLiteral("--to"));
 	const QString bpmStr = takeOptionValue(args, QStringLiteral("--bpm"));
+	const QString sectionsStr = takeOptionValue(args, QStringLiteral("--sections"));
+	const QString barsGridStr = takeOptionValue(args, QStringLiteral("--bars-grid"));
 	if (!rejectUnknownFlags(args, QStringLiteral("analyze"))) { return EXIT_FAILURE; }
-	const double bpm = bpmStr.isEmpty() ? 0.0 : bpmStr.toDouble();
 
 	if (args.isEmpty())
 	{
 		QTextStream err(stderr);
-		err << "Usage: codepositor analyze <audio-file|project-dir> [--from T] [--to T] [--bpm N]\n";
+		err << "Usage: codepositor analyze <audio-file|project-dir> [--from T] [--to T] [--bpm N] [--sections R1,R2] [--bars-grid 4b]\n";
 		return EXIT_FAILURE;
 	}
+
+	const double bpm = bpmStr.isEmpty() ? detectProjectBpmFromPath(args.first(), 0.0) : bpmStr.toDouble();
 
 	QTemporaryDir tmpDir;
 	QString audioFile = args.first();
@@ -3105,6 +3133,63 @@ int CodepositorCli::cmdAnalyze(const QStringList& rawArgs)
 
 	YAML::Node out = analysisToYaml(rep);
 	out["source"] = toStd(args.first());
+
+	auto buildSectionNode = [&](const QString& label, double sSec, double eSec) -> YAML::Node
+	{
+		const AudioAnalysisReport srep = AudioAnalyzer::analyzeFile(audioFile, sSec, eSec);
+		YAML::Node sn(YAML::NodeType::Map);
+		sn.SetStyle(YAML::EmitterStyle::Flow);
+		sn["range"] = toStd(label);
+		if (srep.ok)
+		{
+			sn["silent"] = srep.isSilent;
+			sn["peak_db"] = round2(srep.peakDb);
+			sn["lufs_approx_db"] = round2(srep.lufsApproxDb);
+			sn["clipping_samples"] = srep.clippingSamples;
+			sn["centroid_hz"] = round2(srep.spectralCentroidHz);
+			sn["stereo_width"] = round2(srep.stereoWidth);
+			sn["lr_correlation"] = round2(srep.lrCorrelation);
+		}
+		return sn;
+	};
+
+	if (!sectionsStr.isEmpty())
+	{
+		YAML::Node secSeq(YAML::NodeType::Sequence);
+		for (const QString& token : sectionsStr.split(QLatin1Char(','), Qt::SkipEmptyParts))
+		{
+			const QString trimmed = token.trimmed();
+			const int dash = trimmed.indexOf(QLatin1Char('-'));
+			if (dash <= 0 || dash >= trimmed.size() - 1)
+			{
+				QTextStream err(stderr);
+				err << "Error: invalid section range '" << trimmed << "' (expected START-END, e.g. 0-9.4)\n";
+				return EXIT_FAILURE;
+			}
+			const double sSec = MusicalNotation::parseTimeSeconds(trimmed.left(dash), bpm).value_or(0.0);
+			const double eSec = MusicalNotation::parseTimeSeconds(trimmed.mid(dash + 1), bpm).value_or(rep.durationSec);
+			secSeq.push_back(buildSectionNode(trimmed, sSec, eSec));
+		}
+		out["sections"] = secSeq;
+	}
+	else if (!barsGridStr.isEmpty())
+	{
+		const double effBpm = bpm > 10.0 ? bpm : 120.0;
+		const int stepBars = std::max(1, parsePrerollBars(barsGridStr));
+		const double secPerBar = 4.0 * (60.0 / effBpm);
+		const double windowSec = static_cast<double>(stepBars) * secPerBar;
+		YAML::Node secSeq(YAML::NodeType::Sequence);
+		int barCursor = 1;
+		for (double t = 0.0; t + 0.05 < rep.durationSec; t += windowSec, barCursor += stepBars)
+		{
+			const double tEnd = std::min(static_cast<double>(rep.durationSec), t + windowSec);
+			const QString label = QStringLiteral("bars %1-%2").arg(barCursor).arg(barCursor + stepBars - 1);
+			secSeq.push_back(buildSectionNode(label, t, tEnd));
+		}
+		out["bars_grid_bpm"] = round2(effBpm);
+		out["sections"] = secSeq;
+	}
+
 	writeOut(out, fmt);
 	return EXIT_SUCCESS;
 }
@@ -3115,7 +3200,13 @@ int CodepositorCli::cmdAnalyzeRef(const QStringList& rawArgs)
 	if (wantHelp(args))
 	{
 		QTextStream out(stdout);
-		out << "Usage: codepositor analyze-ref <audio-file> [--role auto|melody|bass|drums|chords] [--from T] [--to T] [--bpm N]\n";
+		out << "Usage: codepositor analyze-ref <audio-file> [options...]\n"
+			<< "Options:\n"
+			<< "  -r, --role <auto|melody|bass|drums|chords>\n"
+			<< "  --from T / --to T / --bpm N\n"
+			<< "  --summary            Compact summary only (omit raw per-hit/per-note event lists)\n"
+			<< "  --max-events <n>     Cap extracted_notes / drum_hits output (default: 64)\n"
+			<< "  --full               Emit all extracted events without truncation\n";
 		return EXIT_SUCCESS;
 	}
 
@@ -3124,13 +3215,20 @@ int CodepositorCli::cmdAnalyzeRef(const QStringList& rawArgs)
 	const QString fromStr = takeOptionValue(args, QStringLiteral("--from"));
 	const QString toStr = takeOptionValue(args, QStringLiteral("--to"));
 	const QString bpmStr = takeOptionValue(args, QStringLiteral("--bpm"));
+	const QString maxEventsStr = takeOptionValue(args, QStringLiteral("--max-events"));
+	const bool summaryOnly = takeFlag(args, QStringLiteral("--summary"));
+	const bool fullEvents = takeFlag(args, QStringLiteral("--full"));
 	if (!rejectUnknownFlags(args, QStringLiteral("analyze-ref"))) { return EXIT_FAILURE; }
 	const double bpm = bpmStr.isEmpty() ? 0.0 : bpmStr.toDouble();
+	const std::size_t maxEvents = fullEvents
+		? static_cast<std::size_t>(1000000)
+		: static_cast<std::size_t>(maxEventsStr.isEmpty() ? 64 : std::max(0, maxEventsStr.toInt()));
 
 	if (args.isEmpty())
 	{
 		QTextStream err(stderr);
-		err << "Usage: codepositor analyze-ref <audio-file> [--role auto|melody|bass|drums|chords] [--from T] [--to T] [--bpm N]\n";
+		err << "Usage: codepositor analyze-ref <audio-file> [--role auto|melody|bass|drums|chords] "
+			<< "[--from T] [--to T] [--bpm N] [--summary] [--max-events 64] [--full]\n";
 		return EXIT_FAILURE;
 	}
 
@@ -3153,46 +3251,75 @@ int CodepositorCli::cmdAnalyzeRef(const QStringList& rawArgs)
 
 	YAML::Node out(YAML::NodeType::Map);
 	out["source"] = toStd(args.first());
-	out["estimated_bpm"] = ref.estimatedBpm;
+	out["estimated_bpm"] = round2(ref.estimatedBpm);
 	out["detected_key"] = toStd(ref.detectedKey);
 	out["acoustics"] = analysisToYaml(ref.acoustics);
 
 	if (!ref.notes.empty())
 	{
-		YAML::Node seq(YAML::NodeType::Sequence);
-		for (const auto& ev : ref.notes)
+		out["total_notes"] = static_cast<int>(ref.notes.size());
+		if (!summaryOnly)
 		{
-			YAML::Node n(YAML::NodeType::Map);
-			n.SetStyle(YAML::EmitterStyle::Flow);
-			n["start_sec"] = round2(ev.startSec);
-			n["dur_sec"] = round2(ev.durationSec);
-			n["note"] = toStd(MusicalNotation::formatNote(ev.midiKey));
-			n["vel"] = ev.velocity;
-			seq.push_back(n);
+			YAML::Node seq(YAML::NodeType::Sequence);
+			const std::size_t limit = std::min(ref.notes.size(), maxEvents);
+			for (std::size_t i = 0; i < limit; ++i)
+			{
+				const auto& ev = ref.notes[i];
+				YAML::Node n(YAML::NodeType::Map);
+				n.SetStyle(YAML::EmitterStyle::Flow);
+				n["start_sec"] = round2(ev.startSec);
+				n["dur_sec"] = round2(ev.durationSec);
+				n["note"] = toStd(MusicalNotation::formatNote(ev.midiKey));
+				n["vel"] = ev.velocity;
+				seq.push_back(n);
+			}
+			out["extracted_notes"] = seq;
+			if (ref.notes.size() > limit)
+			{
+				out["notes_truncated"] = true;
+			}
 		}
-		out["extracted_notes"] = seq;
 	}
 
 	if (!ref.drumHits.empty())
 	{
-		YAML::Node seq(YAML::NodeType::Sequence);
-		for (const auto& hit : ref.drumHits)
+		std::map<QString, int> bandCounts;
+		for (const auto& hit : ref.drumHits) { ++bandCounts[hit.band]; }
+		YAML::Node dsum(YAML::NodeType::Map);
+		dsum.SetStyle(YAML::EmitterStyle::Flow);
+		dsum["total"] = static_cast<int>(ref.drumHits.size());
+		for (const auto& [band, cnt] : bandCounts) { dsum[toStd(band)] = cnt; }
+		out["drum_summary"] = dsum;
+
+		if (!summaryOnly)
 		{
-			YAML::Node n(YAML::NodeType::Map);
-			n.SetStyle(YAML::EmitterStyle::Flow);
-			n["t_sec"] = round2(hit.timeSec);
-			n["band"] = toStd(hit.band);
-			n["vel"] = hit.velocity;
-			seq.push_back(n);
+			YAML::Node seq(YAML::NodeType::Sequence);
+			const std::size_t limit = std::min(ref.drumHits.size(), maxEvents);
+			for (std::size_t i = 0; i < limit; ++i)
+			{
+				const auto& hit = ref.drumHits[i];
+				YAML::Node n(YAML::NodeType::Map);
+				n.SetStyle(YAML::EmitterStyle::Flow);
+				n["t_sec"] = round2(hit.timeSec);
+				n["band"] = toStd(hit.band);
+				n["vel"] = hit.velocity;
+				seq.push_back(n);
+			}
+			out["drum_hits"] = seq;
+			if (ref.drumHits.size() > limit)
+			{
+				out["drum_hits_truncated"] = true;
+			}
 		}
-		out["drum_hits"] = seq;
 	}
 
 	if (!ref.chords.empty())
 	{
 		YAML::Node seq(YAML::NodeType::Sequence);
-		for (const auto& ch : ref.chords)
+		const std::size_t limit = summaryOnly ? std::min<std::size_t>(ref.chords.size(), 32) : std::min(ref.chords.size(), maxEvents);
+		for (std::size_t i = 0; i < limit; ++i)
 		{
+			const auto& ch = ref.chords[i];
 			YAML::Node n(YAML::NodeType::Map);
 			n.SetStyle(YAML::EmitterStyle::Flow);
 			n["start_sec"] = round2(ch.startSec);

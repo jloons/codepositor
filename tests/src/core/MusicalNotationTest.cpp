@@ -174,6 +174,16 @@ private slots:
 				QVERIFY(m >= 48 && m <= 67);
 			}
 		}
+
+		// Enharmonic key signatures (circle of fifths)
+		QVERIFY(MusicalNotation::preferFlatsForScale(*MusicalNotation::parseScale("C minor")));
+		QVERIFY(MusicalNotation::preferFlatsForScale(*MusicalNotation::parseScale("G minor")));
+		QVERIFY(MusicalNotation::preferFlatsForScale(*MusicalNotation::parseScale("D minor")));
+		QVERIFY(MusicalNotation::preferFlatsForScale(*MusicalNotation::parseScale("F major")));
+		QVERIFY(MusicalNotation::preferFlatsForScale(*MusicalNotation::parseScale("C dorian")));
+		QVERIFY(!MusicalNotation::preferFlatsForScale(*MusicalNotation::parseScale("E minor")));
+		QVERIFY(!MusicalNotation::preferFlatsForScale(*MusicalNotation::parseScale("G major")));
+		QVERIFY(!MusicalNotation::preferFlatsForScale(*MusicalNotation::parseScale("A minor")));
 	}
 };
 
