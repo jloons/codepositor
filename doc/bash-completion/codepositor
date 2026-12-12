@@ -8,7 +8,7 @@ _codepositor()
 	prev="${COMP_WORDS[COMP_CWORD-1]}"
 
 	local commands="init open import import-midi validate inspect schema index search-assets \
-		list-instruments list-effects list-samples describe-plugin theory groove preset synth \
+		list-instruments list-effects list-samples list-targets describe-plugin theory groove pattern preset synth \
 		render mix-report analyze analyze-ref match-assets compare help version"
 
 	if [[ "${COMP_CWORD}" -eq 1 ]]; then
@@ -46,6 +46,11 @@ _codepositor()
 		schema)
 			# shellcheck disable=SC2207
 			COMPREPLY=( $(compgen -W "project track clip mixer fx preset" -- "${cur}") )
+			return 0
+			;;
+		pattern)
+			# shellcheck disable=SC2207
+			COMPREPLY=( $(compgen -W "rolling-bass arp chords four-on-the-floor backbeat hats-16th" -- "${cur}") )
 			return 0
 			;;
 		preset)

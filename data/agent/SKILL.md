@@ -42,14 +42,18 @@ Follow the same disciplined edit-compile-test loop used in software engineering:
    codepositor search-assets --kind preset --query bass
    codepositor list-instruments
    codepositor list-effects
-   codepositor describe-plugin tripleoscillator --yaml-snippet
-   codepositor describe-plugin reverbsc --yaml-snippet
+   codepositor list-targets . 01_synth          # Discover exact automatable paths (tracks/..., mixer/..., project/...)
+   codepositor describe-plugin tripleoscillator reverbsc eq compressor --yaml-snippet
    ```
-3. **Verify exact music theory & voice-leading** (zero semitone/transposition slips):
+3. **Verify exact music theory, voice-leading & generate repetitive patterns**:
    ```bash
-   codepositor theory scale "D dorian" --octave 2-5
+   codepositor theory scale "C minor" --octave 2-5
    codepositor theory chord "A7b9" --octave 3 --inversion 0
-   codepositor theory progression "Dm9 G13 Cmaj9 A7b9" --voice-lead --range C3-G4
+   codepositor theory progression "Cm9 Abmaj7 Fm9 Gm7" --voice-lead --range C3-G4
+   # Generate GUI-compatible MIDI clip YAML for repetitive patterns without writing hundreds of lines by hand
+   codepositor pattern rolling-bass --chords "Cm9 Abmaj7 Fm9 Gm7" --bars 8 --octave 2 -o tracks/02_bass/clips/01_drop.yaml
+   codepositor pattern arp --chords "Cm9 Abmaj7 Fm9 Gm7" --bars 8 --direction updown -o tracks/04_arp/clips/01_drop.yaml
+   codepositor pattern hats-16th --bars 8 --swing 0.55 -o tracks/07_hats/clips/01_drop.yaml
    ```
 4. **Edit YAML files directly**:
    - Positions use 1-based `bar:beat` (`"1:1"`, `"1:1.5"`, `"2:3"`), bars (`"4b"`), fractions (`"1/8"`, `"1/8."`, `"1/8t"`), or raw ticks (`"96t"`).
@@ -67,10 +71,13 @@ Follow the same disciplined edit-compile-test loop used in software engineering:
    codepositor render . --bars 5-8 --preroll 1b --tracks 01_synth -o /tmp/preview.wav
    codepositor analyze /tmp/preview.wav
 
-   # One-command master + per-track stem loudness/clipping/EQ/stereo report
-   codepositor mix-report . --bars 5-8
+   # One-command parallel master + per-track stem loudness/clipping/EQ/stereo report (supports --preroll & --jobs)
+   codepositor mix-report . --bars 5-8 --preroll 1b
 
-   # Full song build (wav, flac, ogg, mp3) or clean slug-named per-track stems
+   # Multi-section dynamic arc analysis in one command
+   codepositor analyze dist/song.wav --bars-grid 4b --bpm 102
+
+   # Full song build (wav, flac, ogg, mp3) or parallel uniform-length slug-named per-track stems
    codepositor render . -o dist/song.wav
    codepositor render . --stems -o dist/stems/
    ```
@@ -114,10 +121,11 @@ fx_chain:
 
 ### Native Effect Control Tags (`codepositor describe-plugin <fx> --yaml-snippet`)
 * `reverbsc` → `ReverbSCControls` (`size`, `color`, `input_gain`, `output_gain`)
-* `delay` → `Delay` (`DelayTimeSamples`, `Feedback`, `LfoTime`, `LfoAmount`, `OutGain`)
-* `compressor` → `CompressorControls` (`threshold`, `ratio`, `attack`, `release`, `knee`, `outGain`, `inGain`, `mix`)
+* `delay` → `Delay` (`DelayTimeSamples`, **`FeebackAmount`** — note LMMS historical spelling without `'d'`, `LfoTime`, `LfoAmount`, `OutGain`)
+* `compressor` → `CompressorControls` (`threshold`, `ratio`, `attack`, `release`, `knee`, `outGain`, `inGain`, `mix` — flat `attrs:` preserve logarithmic knob scales in GUI)
 * `stereoenhancer` → `stereoenhancercontrols` (`width`)
-* `eq` → `Eq` | `waveshaper` → `waveshapercontrols` | `bassbooster` → `bassboostercontrols` | `amplifier` → `AmplifierControls`
+* `eq` → `Eq` (`HPactive`, `HPfreq`, `LPactive`, `LPfreq`, `Peak1active..Peak4active`, `Peak1freq..Peak4freq`, `Peak1gain..Peak4gain`, `Inputgain`, `Outputgain`)
+* `waveshaper` → `waveshapercontrols` | `bassbooster` → `bassboostercontrols` | `amplifier` → `AmplifierControls`
 
 ### Mixer Bus (`mixer/01_keys.yaml`)
 ```yaml
@@ -158,6 +166,19 @@ notes:
       - {at: "0", semitones: 0}
       - {at: "1/4", semitones: -2.0}
 ```
+```yaml
+# Automation clip (`tracks/<auto-slug>/clips/01_sweep.yaml`) — run `codepositor list-targets` for valid paths!
+name: Filter Sweep
+kind: automation
+position: "1:1"
+length: "4b"
+progression: linear            # discrete | linear | cubic
+targets:
+  - tracks/01_synth/eldata/fcut
+points:
+  - {at: "1:1", value: 450}
+  - {at: "4:4", value: 3600}
+```
 
 ### Asset Path Rules
 * **Project-local samples**: `src: samples/<file>.wav` (matches `search-assets --scope project` output directly).
@@ -169,8 +190,8 @@ notes:
 ## 4. Matching Reference Audio & External Stems
 
 ```bash
-# Analyze a specific time window of a stem or reference clip
-codepositor analyze-ref stems/bass.wav --from 16s --to 24s --role bass
+# Analyze a specific time window of a stem or reference clip (use --summary for compact overview, --max-events N to cap hits)
+codepositor analyze-ref stems/bass.wav --from 16s --to 24s --role bass --summary
 codepositor analyze-ref stems/drums.wav --from 0:08 --to 0:16 --role drums
 codepositor analyze-ref stems/chords.wav --from 0:00 --to 0:16 --role chords
 
@@ -227,4 +248,8 @@ Use `codepositor mix-report .` and `codepositor analyze` to mix quantitatively:
   * Lofi / Jazz / Neo-Soul: `900 – 1600 Hz`
   * Indie / Acoustic / R&B: `1400 – 2400 Hz`
   * Pop / Electronic / EDM: `2000 – 3500 Hz`
-* **Sustained Notes & `--bars`**: When rendering a mid-song slice (`--bars 5-8`), long notes or ambient beds triggered before bar 5 won't sound unless you pass `--preroll 1b` (or enough bars to cover the trigger bar).
+* **Starting Track `vol` Guide by Instrument Engine** (prevents ~25 dB initial mix mismatches):
+  * `xpressive` (formula synth): `vol: 110 – 180` (quieter default output)
+  * `tripleoscillator` / `monstro`: `vol: 70 – 130`
+  * `audiofileprocessor` (normalized drums/one-shots from `codepositor synth`): `vol: 30 – 65`
+* **Sustained Notes & `--bars`**: When rendering or running `mix-report` on a mid-song slice (`--bars 5-8`), long notes or ambient beds triggered before bar 5 won't sound unless you pass `--preroll 1b` (or enough bars to cover the trigger bar).

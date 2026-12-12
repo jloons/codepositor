@@ -57,8 +57,11 @@ Queries the merged 3-tier index (`project` > `user` > `factory`):
 ### `codepositor list-instruments` / `list-effects` / `list-samples [--query <text>]`
 Fast listing of installed instruments, audio effects, and available samples.
 
-### `codepositor describe-plugin <name> [--full] [--yaml-snippet]`
-Instantiates an instrument or audio effect plugin headlessly and prints its `controls_tag` (for effects), `default_params` (with large base64 blobs truncated unless `--full` is passed), and `controls` linked to exact `param:` keys, min/max/step/default ranges, and enum mappings. Pass `--yaml-snippet` for a ready-to-paste YAML block.
+### `codepositor list-targets [project-dir] [track-slug|mixer-index|project]`
+Lists all canonical automatable semantic target paths (`tracks/<slug>/eldata/fcut`, `tracks/<slug>/vol`, `tracks/<slug>/params/<param>`, `tracks/<slug>/fx/<idx>/<param>`, `mixer/<ch>/volume`, `mixer/<ch>/sends/<dest>`, `project/bpm`, etc.) with `label`, `min`, `max`, current `value`, and `scale: log` when logarithmic.
+
+### `codepositor describe-plugin <name> [name2 ...] [--full] [--yaml-snippet] [--minimal|--all]`
+Instantiates one or more instrument or audio effect plugins headlessly in a single engine session and prints `controls_tag` (for effects), `default_params` (including logarithmic child models such as `compressor`/`eq` controls, with large base64 blobs truncated unless `--full` is passed), and `controls` linked to exact `param:` keys, ranges, `scale: log`, and enum mappings. `--yaml-snippet` emits all primary controls (omitting tempo-sync bookkeeping clutter unless `--all` is passed; `--minimal` selects the top 16 prioritized controls).
 
 ### `codepositor theory scale|chord|progression <expr> [options...]`
 Deterministic music theory lookup with jazz/altered chord support, proper enharmonic spelling, and voice-led progressions:
@@ -68,8 +71,14 @@ codepositor theory chord "A7b9" --octave 3 --inversion 0
 codepositor theory progression "Dm9 G13 Cmaj9 A7b9" --voice-lead --range C3-G4
 ```
 
-### `codepositor groove <clip.yaml> [--swing 0.62] [--grid 1/8] [--humanize-timing 8] [--humanize-vel 6] [--bpm 120] [--seed 42]`
-Applies swing and deterministic timing/velocity humanization directly to a MIDI clip YAML file.
+### `codepositor groove <clip.yaml> [--swing 0.62] [--grid 1/8] [--humanize-timing 8] [--humanize-vel 6] [--bpm <auto>] [--seed 42]`
+Applies swing and deterministic timing/velocity humanization directly to a MIDI clip YAML file. Automatically detects `bpm` from the nearest parent `project.yaml` when `--bpm` is omitted.
+
+### `codepositor pattern <type> [options...]`
+Generates standard, 100% GUI-compatible MIDI clip YAML (`rolling-bass`, `arp`, `chords`, `four-on-the-floor`, `backbeat`, `hats-16th`):
+* `--chords "<C1 C2 ...>"` — space-separated chords (voice-led automatically for `arp` / `chords`).
+* `--bars <N>`, `--bars-per-chord <N>`, `--rate <1/16|1/8|1/4|1b>`, `--direction <up|down|updown|random>`.
+* `--note <pitch>`, `--octave <N>`, `--range <C3-G4>`, `--vel <N>`, `--accent <N>`, `--gate <0.1..1.0>`, `--swing <0.5..0.75>`, `--position <pos>`, `--name <title>`, `-o <clip.yaml>`.
 
 ### `codepositor preset save <track-slug> <name> [--project <dir>] [--global]`
 Extracts a track's instrument, parameters, sound shaping, and FX chain into a reusable `<slug>.preset.yaml` file (project-local or global user library).
@@ -99,18 +108,19 @@ Renders the project headlessly ("build"):
 * Full song export (`wav`, `flac`, `ogg`, `mp3`): `codepositor render . -o dist/song.mp3`
 * Partial bar slice: `--bars <start>-<end>` (1-based inclusive, e.g. `--bars 5-8`) with optional `--preroll <bars>` (e.g. `--preroll 1b`)
 * Track filter: `--tracks <slug1,slug2>` (matches folder slugs or track names; fails clearly if none match)
-* Per-track stems: `--stems` (writes clean slug-named files like `01_rhodes.wav` into `-o dist/stems/`)
+* Per-track stems: `--stems` (writes ascending slug-named files like `01_rhodes.wav` into `-o dist/stems/`, parallelized across CPU cores via `--jobs <N>`, and aligned to full project length by default via `--uniform-length`; pass `--no-uniform-length` to stop per track)
 * Quality options: `-f <wav|flac|ogg|mp3>`, `-s <samplerate>`, `-b <bitrate>`, `--float`
 
-### `codepositor mix-report [dir] [--bars START-END] [--preroll 1b]`
-Renders master mix + per-track stems in one command and returns a compact mixing report with master metrics and per-track `slug`, `peak_db`, `lufs_approx_db`, `clipping_samples`, `centroid_hz`, `stereo_width`, `lr_correlation`, and `silent`.
+### `codepositor mix-report [dir] [--bars START-END] [--preroll 1b] [--jobs N]`
+Renders master mix + per-track stems in parallel in one command and returns a compact mixing report with master metrics and per-track `slug`, `peak_db`, `lufs_approx_db`, `clipping_samples`, `centroid_hz`, `stereo_width`, `lr_correlation`, and `silent`.
 
-### `codepositor analyze <audio|dir> [--from <T>] [--to <T>] [--bpm <N>]`
-Outputs loudness (`peak_db`, `rms_db`, `lufs_approx_db`), clipping, silence detection, 7-band EQ (`sub`..`air`), spectral centroid/rolloff, stereo width/correlation, attack/decay/tail decay, modulation periodicity, detected pitch, and inferred acoustic tags.
+### `codepositor analyze <audio|dir> [--from <T>] [--to <T>] [--bpm <N>] [--sections R1,R2,...] [--bars-grid 4b]`
+Outputs loudness (`peak_db`, `rms_db`, `lufs_approx_db`), clipping, silence detection, 7-band EQ (`sub`..`air`), spectral centroid/rolloff, stereo width/correlation, attack/decay/tail decay, modulation periodicity, detected pitch, and inferred acoustic tags. Pass `--sections 0-9.4,9.4-28.2,...` or `--bars-grid 4b` to inspect the full song dynamic arc in a single command.
 
-### `codepositor analyze-ref <audio> [--role auto|melody|bass|drums|chords] [--from <T>] [--to <T>] [--bpm <N>]`
+### `codepositor analyze-ref <audio> [--role auto|melody|bass|drums|chords] [--from <T>] [--to <T>] [--bpm <N>] [--summary] [--max-events 64] [--full]`
 Extracts musical structure + FX profile from a reference audio clip or external Level-B stem:
-* Estimated BPM, key, global chromagram, and onset timestamps.
+* Estimated BPM, key, global chromagram, and `drum_summary` hit counts by band.
+* Event lists (`extracted_notes`, `drum_hits`) default to a cap of `--max-events 64` (pass `--summary` for overview only, or `--full` for all events).
 * `melody`/`bass`: YIN monophonic pitch tracking → candidate note sequence.
 * `drums`: 3-band (`kick`/`snare`/`hihat`) rhythm hit list.
 * `chords`: bar-windowed chord progression timeline.

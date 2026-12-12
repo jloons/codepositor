@@ -55,6 +55,7 @@ private:
 	static int cmdSchema(const QStringList& args);
 	static int cmdTheory(const QStringList& args);
 	static int cmdGroove(const QStringList& args);
+	static int cmdPattern(const QStringList& args);
 	static int cmdPreset(const QStringList& args);
 	static int cmdListPlugins(const QString& kind, const QStringList& args);
 	static int cmdListSamples(const QStringList& args);

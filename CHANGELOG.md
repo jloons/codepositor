@@ -5,6 +5,28 @@ All notable changes to **Codepositor** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-12
+
+### Added
+- **Bidirectional semantic automation targets & `codepositor list-targets`**: Canonical target grammar (`tracks/<slug>/vol|pan|pitch|params/<param>|eldata/<attr>|eldata/<env>/<attr>|fx/<idx>/<param>`, `mixer/<ch>/volume|muted|soloed|sends/<dest>|fx/<idx>/<param>`, `project/bpm|master_volume|master_pitch`) with automatic Stage 2 XML attribute-to-element promotion, clear compile/`--strict` validation errors on unresolved or invalid targets, lossless GUI round-trip serialization, live-sync target binding, and the new `list-targets` CLI command.
+- **Granular GUI auto-save (`ProjectSyncManager` + `writeProjectIncremental`)**: Baseline-diffed in-memory virtual serialization writes **only** YAML files that actually changed during GUI edits (and removes deleted tracks/clips cleanly), preserving comments, `key:`, `swing:`/`humanize_*`, stable folder/clip slugs, and portable relative `samples/` paths on untouched files. Also adds live-sync reconciliation for mixer `sends:`.
+- **Parallel stem rendering (`--jobs N`) & uniform-length ascending stems**: Multi-process worker pool for `codepositor mix-report` and `codepositor render --stems`, rendering stems in ascending `01..N` order with full-project uniform duration by default (`--uniform-length` / `--no-uniform-length`).
+- **Declarative GUI-compatible pattern generator (`codepositor pattern`)**: Generates standard MIDI clip YAML (`rolling-bass`, `arp`, `chords`, `four-on-the-floor`, `backbeat`, `hats-16th`) directly editable in `codepositor-studio`'s Piano Roll without breaking GUI round-trip.
+- **Multi-section audio analysis & compact reference summaries**: Added `analyze --sections R1,R2,...` and `--bars-grid <dur>`, plus `analyze-ref --summary`, `--max-events N` (default `64`), `--full`, and per-band `drum_summary`.
+- **Multi-plugin `describe-plugin` & smarter `--yaml-snippet`**: Accepts multiple plugin names in one engine session (`describe-plugin reverbsc eq delay compressor`), removes the 16-key alphabetical cutoff (filtering tempo-sync bookkeeping keys by default), and adds `--minimal` and `--all`.
+- **Architecture roadmap & technical debt tracker (`doc/roadmap.md`)**: Documents future core/GUI upgrades (native `MidiClip` looping/`repeat: N`, first-class `PatternTrack` YAML, entity-level dirty tracking, non-destructive core groove, non-singleton `Engine`, and plugin ecosystem tech debt).
+
+### Fixed
+- **Logarithmic `AutomatableModel` controls (`compressor`, `eq`)**: `describe-plugin` and `validate --strict` now introspect child `AutomatableModel` elements (`threshold`, `ratio`, `attack`, `release`, `knee`, `HPfreq`, `LPfreq`, `Peak1freq..4`, etc.), `AutomatableModel::loadSettings()` preserves `ScaleType::Logarithmic` when loading flat XML attributes (keeping GUI knobs logarithmic), non-automated log models flatten cleanly into YAML `attrs:`, and `children:` nodes omitting `id:` receive unique auto-assigned `JO-ID`s.
+- **Strict CLI option validation & `groove` BPM auto-detection**: All CLI subcommands now reject unknown or incomplete options (e.g. `--humanize-ms`, `--limit`) with exit code `1`; `codepositor groove` automatically inherits `bpm` from the nearest parent `project.yaml`.
+- **Delay parameter documentation (`FeebackAmount`)**: Corrected `codepositor schema` and `SKILL.md` to reflect LMMS's actual `Delay` control attribute `FeebackAmount` (without `'d'`), and added per-engine starting track volume guidance and `mix-report --preroll` documentation to `SKILL.md`.
+- **YAML float noise & scale enharmonic spelling**: Eliminated IEEE-754 double noise (`0.53000000000000003`) across CLI and project YAML output, and fixed circle-of-fifths enharmonic flat spelling in `theory scale` and `validate` warnings (`C minor` → `C, D, Eb, F, G, Ab, Bb`).
+
+## [0.2.1] - 2026-12-12
+
+### Fixed
+- Bundled transitive Qt plugin libraries and fixed `yamllint` line-length check in the 0install release workflow.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added
@@ -39,5 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ProceduralSynth` (`codepositor synth`), native FFTW DSP `AudioAnalyzer` (`analyze`, `analyze-ref`, `compare`), 3-tier acoustic `AssetIndex` (`index`, `search-assets`, `match-assets`), and `MusicalNotation` (`theory`, `import-midi`).
 - Multi-stage Debian Podman/Docker images (`cli` and `gui`), bundled `SKILL.md`, English documentation, bash completions, and CI pipelines (Linux AppImage/0install, Windows, macOS).
 
+[0.3.0]: https://github.com/jloons/codepositor/compare/v0.2.1...v0.3.0
+[0.2.1]: https://github.com/jloons/codepositor/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/jloons/codepositor/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jloons/codepositor/releases/tag/v0.1.0

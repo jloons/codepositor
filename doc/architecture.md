@@ -12,10 +12,10 @@ Codepositor turns a music project into a structured source-code repository where
    - **Stage 1 — Unit Compile** (`ProjectYamlFormat::compileFile`): parses and validates a single YAML file in isolation, translating human/AI-readable musical notation into LMMS ticks and reporting exact `file:line:column` diagnostics.
    - **Stage 2 — Link Stage** (`ProjectYamlFormat::compileProject`): resolves cross-file references (track order, reusable `.preset.yaml` inheritance, `blobs/`, `samples/`, mixer channels, semantic automation IDs, and optional scale/key warnings) into a canonical `DataFile` DOM.
 4. **Granular Live Sync (GUI ↔ Disk)**:
-   - `ProjectSyncManager` recursively monitors the project tree with `QFileSystemWatcher`, 200 ms debouncing, and SHA-256 content-hash echo suppression.
-   - **GUI → Disk**: edits mark the project dirty and auto-save cleanly (Figma/VS Code style), persisting UI window geometry separately to `.codepositor-ui.yaml` (gitignored).
+   - `ProjectSyncManager` recursively monitors the project tree with `QFileSystemWatcher`, debouncing (200 ms external / 400 ms auto-save), and SHA-256 content-hash echo suppression.
+   - **GUI → Disk**: edits mark the project dirty and trigger baseline-diffed granular auto-save (`writeProjectIncremental`), writing **only** files whose canonical YAML actually changed while preserving comments, `key:`, `swing:`, and relative `samples/` paths in untouched files, and persisting UI window geometry separately to `.codepositor-ui.yaml` (gitignored).
    - **Disk → GUI**: external edits are unit-validated first; invalid YAML shows non-blocking diagnostics without corrupting live audio state. Simultaneous GUI/disk edits surface a non-blocking conflict banner (*Reload from disk* / *Keep local*).
-   - **Granular Reconciliation**: valid changes mutate only the affected `Clip`, `Track`, `MixerChannel`, or `Song` header on the Qt main thread wrapped in `Engine::audioEngine()->requestChangeInModel()` / `doneChangeInModel()`.
+   - **Granular Reconciliation**: valid changes mutate only the affected `Clip` (including live semantic automation target binding), `Track`, `MixerChannel` (including `sends:`), or `Song` header on the Qt main thread wrapped in `Engine::audioEngine()->requestChangeInModel()` / `doneChangeInModel()`.
    - **Safe Window Teardown**: deleting a track externally detaches `PianoRoll` and `AutomationEditor` if viewing its clips, removes its `TrackView` (closing `InstrumentTrackWindow`, `MidiCCRackView`, and `EffectControlDialog`s), and destroys its `Instrument` (terminating remote plugin GUIs like ZynAddSubFX/VST via `RemotePlugin`).
 5. **3-Tier Merged Acoustic Asset Index (`project` > `user` > `factory`)**:
    - **Factory tier** (`data/index/factory-assets.yaml`): precomputed during CI/build for 0 ms startup.
@@ -23,5 +23,11 @@ Codepositor turns a music project into a structured source-code repository where
    - **Project tier** (`.codepositor-cache/project-index.yaml`): incrementally scanned on every query inside a project so zero project-local resources are ever missed.
 6. **Deterministic Native C++ DSP (`AudioAnalyzer`)**:
    - Powered by `SampleDecoder` and `fftw3f` with zero heavy ML runtime dependencies.
-   - Supports loudness/clipping checks, 7-band EQ, stereo width, post-onset reverb tail decay, envelope modulation periodicity, MFCC timbre fingerprinting, YIN monophonic pitch tracking, 3-band drum onset grids, bar-windowed chromagram chords, and actionable differential comparisons (`compare`).
+   - Supports loudness/clipping checks, 7-band EQ, stereo width, post-onset reverb tail decay, envelope modulation periodicity, MFCC timbre fingerprinting, YIN monophonic pitch tracking, 3-band drum onset grids, bar-windowed chromagram chords, multi-section analysis, and actionable differential comparisons (`compare`).
    - Heavy polyphonic stem-separation / transcription models (Level B) are intentionally decoupled to external companion services whose `.wav` stems and `.mid` outputs Codepositor natively consumes via `analyze-ref`, `match-assets`, and `import-midi`.
+
+---
+
+## Roadmap & Technical Debt
+
+See [roadmap.md](roadmap.md) for planned future core/GUI architectural upgrades (native `MidiClip` looping/`repeat: N`, first-class `PatternTrack` YAML, entity-level dirty tracking, non-destructive core groove, non-singleton `Engine`, and tracked technical debt).
