@@ -25,6 +25,7 @@
 #include "SampleDecoder.h"
 
 #include <QFile>
+#include <QFileInfo>
 #include <QString>
 #include <algorithm>
 #include <memory>
@@ -97,11 +98,15 @@ auto decodeSampleSF(const QString& audioFile) -> std::optional<SampleDecoder::Re
 
 auto decodeSampleDS(const QString& audioFile) -> std::optional<SampleDecoder::Result>
 {
+	if (!QFileInfo::exists(audioFile)) { return std::nullopt; }
+
 	// Populated by DrumSynth::GetDSFileSamples
 	int_sample_t* dataPtr = nullptr;
 
 	auto ds = DrumSynth{};
-	const auto engineRate = Engine::audioEngine()->outputSampleRate();
+	const auto engineRate = Engine::audioEngine()
+		? Engine::audioEngine()->outputSampleRate()
+		: static_cast<sample_rate_t>(44100);
 	const auto frames = ds.GetDSFileSamples(audioFile, dataPtr, DEFAULT_CHANNELS, engineRate);
 	const auto data = std::unique_ptr<int_sample_t[]>{dataPtr}; // NOLINT, we have to use a C-style array here
 

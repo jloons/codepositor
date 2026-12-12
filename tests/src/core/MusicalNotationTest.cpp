@@ -141,6 +141,40 @@ private slots:
 		QCOMPARE(midi.notes[0].pos, 0);
 		QCOMPARE(midi.notes[0].len, 48); // quarter note = 48 LMMS ticks
 	}
+
+	void jazzChordsEnharmonicAndVoiceLeading()
+	{
+		using namespace lmms;
+
+		const auto a7b9 = MusicalNotation::parseChord("A7b9", 3, 0);
+		QVERIFY(a7b9.has_value());
+		QVERIFY(a7b9->noteNames.contains(QStringLiteral("Bb4")));
+		QVERIFY(!a7b9->noteNames.contains(QStringLiteral("A#4")));
+
+		const auto a7alt = MusicalNotation::parseChord("A7alt", 3, 0);
+		QVERIFY(a7alt.has_value());
+		QVERIFY(a7alt->midiNotes.size() >= 5);
+
+		const auto c69 = MusicalNotation::parseChord("C6/9", 4, 0);
+		QVERIFY(c69.has_value());
+		QCOMPARE(c69->midiNotes.size(), std::size_t{5});
+
+		QString err;
+		const auto prog = MusicalNotation::voiceLeadProgression(
+			{QStringLiteral("Dm9"), QStringLiteral("G13"), QStringLiteral("Cmaj9"), QStringLiteral("A7b9")},
+			48, 67, true, &err);
+		QVERIFY2(err.isEmpty(), qPrintable(err));
+		QCOMPARE(prog.size(), std::size_t{4});
+		for (const auto& ch : prog)
+		{
+			QVERIFY(!ch.midiNotes.empty());
+			QVERIFY(!ch.bassNote.isEmpty());
+			for (int m : ch.midiNotes)
+			{
+				QVERIFY(m >= 48 && m <= 67);
+			}
+		}
+	}
 };
 
 QTEST_GUILESS_MAIN(MusicalNotationTest)

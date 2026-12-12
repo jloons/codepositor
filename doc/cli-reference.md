@@ -3,7 +3,7 @@
 The `codepositor` binary is a headless command-line interface designed for both humans and AI coding agents.
 
 * **Default output format**: Compact YAML (low token footprint, consistent with project files).
-* **Global format flags**: `--format yaml|json` or `--json`.
+* **Global flags**: `--format yaml|json`, `--json`, `--verbose` (routes internal LMMS/Qt/LV2/PERFLOG logs to `stderr`), `-h`/`--help` (supported uniformly on every subcommand).
 * **Exit codes**: `0` on success, non-zero on validation/usage/runtime error.
 
 ---
@@ -22,13 +22,17 @@ Converts a modern LMMS (1.2 / 1.3+) project file into a modular Codepositor YAML
 ### `codepositor import-midi <file.mid> --track <slug> [--project <dir>] [--clip <name>] [--midi-track <n>]`
 Parses a Standard MIDI File (SMF Type 0 or 1) and writes a clean YAML clip into `tracks/<slug>/clips/<clip>.yaml`.
 
-### `codepositor validate [dir] [--file <path>]`
+### `codepositor validate [dir] [--file <path>] [--strict]`
 Runs the 2-stage granular YAML compiler:
 * With `--file <path>`: Stage 1 unit compilation & validation on a single file with `file:line:column` diagnostics.
-* Without `--file`: Full Stage 1 + Stage 2 cross-file link validation (unique slugs, presets, blobs, samples, mixer channels, and optional `key` harmonic warnings).
+* Without `--file`: Full Stage 1 + Stage 2 cross-file link validation (unique slugs, presets, blobs, sample paths, mixer channels & send-cycle detection, and optional `key` harmonic warnings pointing to the exact clip file and out-of-scale notes).
+* With `--strict`: Additionally verifies that all referenced instruments and effects are installed, validates every `params:` key and effect `controls[].tag`/`attrs` key against live plugin schemas (with case-insensitive suggestions), and promotes missing mixer channels to errors.
 
 ### `codepositor inspect [dir]`
 Prints a compact overview of BPM, time signature, key, length in bars, tracks (slug, instrument, mixer channel, clip/note counts), mixer channels + FX, and local samples/presets.
+
+### `codepositor schema [project|track|clip|mixer|fx|preset]`
+Prints a concise, commented YAML schema reference for Codepositor project files (`base_note`, `eldata` filter types, native `fx_chain` control tags, `sends`, per-note `detune`, automation clips, `preset:`, and groove fields).
 
 ---
 
@@ -47,20 +51,25 @@ Queries the merged 3-tier index (`project` > `user` > `factory`):
 * `--sub-min <0..1>` — minimum sub+bass energy ratio.
 * `--decay-max <ms>` — maximum decay duration in milliseconds.
 * `--tonal` / `--noisy` — harmonicity filter.
+* `--include-unavailable` — include presets for plugins not compiled in the current build (excluded by default).
 * `--limit <n>` — max results (default: 25).
 
 ### `codepositor list-instruments` / `list-effects` / `list-samples [--query <text>]`
 Fast listing of installed instruments, audio effects, and available samples.
 
-### `codepositor describe-plugin <name>`
-Instantiates a plugin headlessly and prints its real parameter names, types (`float`, `int`, `bool`, `combo`), min/max ranges, step sizes, and default values.
+### `codepositor describe-plugin <name> [--full] [--yaml-snippet]`
+Instantiates an instrument or audio effect plugin headlessly and prints its `controls_tag` (for effects), `default_params` (with large base64 blobs truncated unless `--full` is passed), and `controls` linked to exact `param:` keys, min/max/step/default ranges, and enum mappings. Pass `--yaml-snippet` for a ready-to-paste YAML block.
 
-### `codepositor theory scale|chord <expr> [--octave <range|n>] [--inversion <n>]`
-Deterministic music theory lookup backed by LMMS's built-in `ChordTable`:
+### `codepositor theory scale|chord|progression <expr> [options...]`
+Deterministic music theory lookup with jazz/altered chord support, proper enharmonic spelling, and voice-led progressions:
 ```bash
-codepositor theory scale "F# dorian" --octave 3-4
-codepositor theory chord "Cmaj9" --octave 4 --inversion 1
+codepositor theory scale "D dorian" --octave 3-4
+codepositor theory chord "A7b9" --octave 3 --inversion 0
+codepositor theory progression "Dm9 G13 Cmaj9 A7b9" --voice-lead --range C3-G4
 ```
+
+### `codepositor groove <clip.yaml> [--swing 0.62] [--grid 1/8] [--humanize-timing 8] [--humanize-vel 6] [--bpm 120] [--seed 42]`
+Applies swing and deterministic timing/velocity humanization directly to a MIDI clip YAML file.
 
 ### `codepositor preset save <track-slug> <name> [--project <dir>] [--global]`
 Extracts a track's instrument, parameters, sound shaping, and FX chain into a reusable `<slug>.preset.yaml` file (project-local or global user library).
@@ -74,8 +83,12 @@ Renders a mathematical / floatbeat / bytebeat expression directly to a stereo WA
 * `--duration <sec>` — sample duration in seconds (default: `1.0`).
 * `--samplerate <hz>` — output sample rate (default: `44100`).
 * `--freq <hz>` — base frequency variable `f` (default: `220`).
+* `--lowpass <hz>` / `--highpass <hz>` — post-process 2-pole Butterworth filters.
+* `--fade-in <sec>` / `--fade-out <sec>` — cosine fade-in / fade-out.
+* `--fade-loop <sec>` — seamless crossfade loop overlap for clickless ambient/texture loops.
 * `--bytebeat` — interpret integer output modulo 256 as `-1..+1`.
 * `--no-normalize` — disable automatic peak normalization.
+* Supports `pink()`, `lp(x, hz, q)`, `hp(x, hz, q)`, and `bp(x, hz, q)` primitives directly in expressions.
 
 ---
 
@@ -84,10 +97,13 @@ Renders a mathematical / floatbeat / bytebeat expression directly to a stereo WA
 ### `codepositor render [dir] -o <out> [options...]`
 Renders the project headlessly ("build"):
 * Full song export (`wav`, `flac`, `ogg`, `mp3`): `codepositor render . -o dist/song.mp3`
-* Partial bar slice: `--bars <start>-<end>` (1-based inclusive, e.g. `--bars 5-8`)
-* Track filter: `--tracks <slug1,slug2>` (renders only matching tracks)
-* Per-track stems: `--stems` (writes individual track files into output directory `-o dist/stems/`)
+* Partial bar slice: `--bars <start>-<end>` (1-based inclusive, e.g. `--bars 5-8`) with optional `--preroll <bars>` (e.g. `--preroll 1b`)
+* Track filter: `--tracks <slug1,slug2>` (matches folder slugs or track names; fails clearly if none match)
+* Per-track stems: `--stems` (writes clean slug-named files like `01_rhodes.wav` into `-o dist/stems/`)
 * Quality options: `-f <wav|flac|ogg|mp3>`, `-s <samplerate>`, `-b <bitrate>`, `--float`
+
+### `codepositor mix-report [dir] [--bars START-END] [--preroll 1b]`
+Renders master mix + per-track stems in one command and returns a compact mixing report with master metrics and per-track `slug`, `peak_db`, `lufs_approx_db`, `clipping_samples`, `centroid_hz`, `stereo_width`, `lr_correlation`, and `silent`.
 
 ### `codepositor analyze <audio|dir> [--from <T>] [--to <T>] [--bpm <N>]`
 Outputs loudness (`peak_db`, `rms_db`, `lufs_approx_db`), clipping, silence detection, 7-band EQ (`sub`..`air`), spectral centroid/rolloff, stereo width/correlation, attack/decay/tail decay, modulation periodicity, detected pitch, and inferred acoustic tags.

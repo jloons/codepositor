@@ -59,7 +59,7 @@ class TrackContainerView;
 const int MINIMAL_TRACK_HEIGHT = 32;
 const int DEFAULT_TRACK_HEIGHT = 32;
 
-char const *const FILENAME_FILTER = "[\\0000-\x1f\"*/:<>?\\\\|\x7f]";
+char const *const FILENAME_FILTER = "[\\x00-\\x1f\"*/:<>?\\\\|\\x7f]";
 
 
 //! Base-class for all tracks

@@ -101,10 +101,9 @@ inline void MixerChannel::processed()
 void MixerChannel::incrementDeps()
 {
 	const auto i = m_dependenciesMet++ + 1;
-	if( i >= m_receives.size() && ! m_queued )
+	if (i >= m_receives.size() && !m_queued.exchange(true))
 	{
-		m_queued = true;
-		AudioEngineWorkerThread::addJob( this );
+		AudioEngineWorkerThread::addJob(this);
 	}
 }
 
@@ -564,6 +563,10 @@ FloatModel * Mixer::channelSendModel( mix_ch_t fromChannel, mix_ch_t toChannel )
 
 void Mixer::mixToChannel(const AudioBuffer& buffer, mix_ch_t dest)
 {
+	if (dest < 0 || static_cast<std::size_t>(dest) >= m_mixerChannels.size())
+	{
+		dest = 0;
+	}
 	const auto channel = m_mixerChannels[dest];
 	if (!channel->m_muteModel.value())
 	{

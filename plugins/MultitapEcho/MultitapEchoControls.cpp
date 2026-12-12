@@ -84,16 +84,20 @@ void MultitapEchoControls::loadSettings( const QDomElement & elem )
 	m_swapInputs.loadSettings( elem, "swapinputs" );
 	m_stages.loadSettings( elem, "stages" );
 	
-	int size = 0;
-	char * dst = 0;
-	
-	base64::decode( elem.attribute( "ampsteps"), &dst, &size );
-	m_ampGraph.setSamples( (float*) dst );
-
-	base64::decode( elem.attribute( "lpsteps"), &dst, &size );
-	m_lpGraph.setSamples( (float*) dst );
-	
-	delete[] dst;
+	auto loadStepGraph = [&](const char* attr, graphModel& g)
+	{
+		if (!elem.hasAttribute(attr) || elem.attribute(attr).isEmpty()) { return; }
+		int size = 0;
+		char* dst = nullptr;
+		base64::decode(elem.attribute(attr), &dst, &size);
+		if (dst && size >= static_cast<int>(g.length() * sizeof(float)))
+		{
+			g.setSamples(reinterpret_cast<float*>(dst));
+		}
+		delete[] dst;
+	};
+	loadStepGraph("ampsteps", m_ampGraph);
+	loadStepGraph("lpsteps", m_lpGraph);
 }
 
 

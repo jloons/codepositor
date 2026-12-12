@@ -51,6 +51,14 @@ struct EvalContext
 	double dur = 1.0;
 	double f = 220.0;
 	uint32_t rngState = 1337u;
+	// Paul Kellet pink noise filter state
+	double pinkB0 = 0.0;
+	double pinkB1 = 0.0;
+	double pinkB2 = 0.0;
+	double pinkB3 = 0.0;
+	double pinkB4 = 0.0;
+	double pinkB5 = 0.0;
+	double pinkB6 = 0.0;
 
 	double nextNoise()
 	{
@@ -61,6 +69,20 @@ struct EvalContext
 		x ^= x << 5;
 		rngState = x;
 		return (static_cast<double>(x) / 2147483647.5) - 1.0;
+	}
+
+	double nextPink()
+	{
+		const double white = nextNoise();
+		pinkB0 = 0.99886 * pinkB0 + white * 0.0555179;
+		pinkB1 = 0.99332 * pinkB1 + white * 0.0750759;
+		pinkB2 = 0.96900 * pinkB2 + white * 0.1538520;
+		pinkB3 = 0.86650 * pinkB3 + white * 0.3104856;
+		pinkB4 = 0.55000 * pinkB4 + white * 0.5329522;
+		pinkB5 = -0.7616 * pinkB5 - white * 0.0168980;
+		const double out = (pinkB0 + pinkB1 + pinkB2 + pinkB3 + pinkB4 + pinkB5 + pinkB6 + white * 0.5362) * 0.11;
+		pinkB6 = white * 0.115926;
+		return std::clamp(out, -1.0, 1.0);
 	}
 };
 
@@ -180,6 +202,9 @@ struct CallNode final : ExprNode
 {
 	std::string fn;
 	std::vector<ExprPtr> args;
+	// Cytomic TPT SVF state for lp()/hp()/bp() expression filters
+	mutable double ic1eq = 0.0;
+	mutable double ic2eq = 0.0;
 	CallNode(std::string f, std::vector<ExprPtr> a) : fn(std::move(f)), args(std::move(a)) {}
 
 	static double wrapPhase(double x)
@@ -187,6 +212,25 @@ struct CallNode final : ExprNode
 		double p = std::fmod(x, 1.0);
 		if (p < 0.0) { p += 1.0; }
 		return p;
+	}
+
+	double stepSvf(double v0, double cutoffHz, double qVal, double sr, int mode) const
+	{
+		const double fc = std::clamp(cutoffHz, 10.0, sr * 0.45);
+		const double q = std::clamp(qVal, 0.25, 20.0);
+		const double g = std::tan(std::numbers::pi * fc / sr);
+		const double k = 1.0 / q;
+		const double a1 = 1.0 / (1.0 + g * (g + k));
+		const double a2 = g * a1;
+		const double a3 = g * a2;
+		const double v3 = v0 - ic2eq;
+		const double v1 = a1 * ic1eq + a2 * v3;
+		const double v2 = ic2eq + a2 * ic1eq + a3 * v3;
+		ic1eq = 2.0 * v1 - ic1eq;
+		ic2eq = 2.0 * v2 - ic2eq;
+		if (mode == 0) { return v2; }            // low-pass
+		if (mode == 1) { return v0 - k * v1 - v2; } // high-pass
+		return v1;                               // band-pass
 	}
 
 	double eval(EvalContext& ctx) const override
@@ -225,6 +269,10 @@ struct CallNode final : ExprNode
 			return p < 0.5 ? (4.0 * p - 1.0) : (3.0 - 4.0 * p);
 		}
 		if (fn == "noise") { return ctx.nextNoise(); }
+		if (fn == "pink") { return ctx.nextPink(); }
+		if (fn == "lp") { return stepSvf(arg(0), arg(1, 1200.0), arg(2, 0.7071), ctx.sr, 0); }
+		if (fn == "hp") { return stepSvf(arg(0), arg(1, 200.0), arg(2, 0.7071), ctx.sr, 1); }
+		if (fn == "bp") { return stepSvf(arg(0), arg(1, 1000.0), arg(2, 1.4), ctx.sr, 2); }
 		if (fn == "env")
 		{
 			const double att = std::max(1e-5, arg(0, 0.005));
@@ -549,7 +597,11 @@ ProceduralSynthResult ProceduralSynth::renderToWav(const ProceduralSynthOptions&
 	}
 
 	const int totalFrames = std::max(1, static_cast<int>(std::llround(options.durationSec * res.sampleRate)));
-	std::vector<float> interleaved(static_cast<std::size_t>(totalFrames) * 2, 0.0f);
+	const int loopFrames = (options.fadeLoopSec > 0.0)
+		? std::clamp(static_cast<int>(std::llround(options.fadeLoopSec * res.sampleRate)), 1, totalFrames / 2)
+		: 0;
+	const int renderFrames = totalFrames + loopFrames;
+	std::vector<float> interleaved(static_cast<std::size_t>(renderFrames) * 2, 0.0f);
 
 	EvalContext ctxL;
 	ctxL.sr = static_cast<double>(res.sampleRate);
@@ -571,8 +623,7 @@ ProceduralSynthResult ProceduralSynth::renderToWav(const ProceduralSynthOptions&
 		return static_cast<float>(v);
 	};
 
-	float peak = 0.0f;
-	for (int n = 0; n < totalFrames; ++n)
+	for (int n = 0; n < renderFrames; ++n)
 	{
 		const double sec = static_cast<double>(n) / static_cast<double>(res.sampleRate);
 		ctxL.t = sec;
@@ -589,8 +640,81 @@ ProceduralSynthResult ProceduralSynth::renderToWav(const ProceduralSynthOptions&
 
 		interleaved[static_cast<std::size_t>(n) * 2] = l;
 		interleaved[static_cast<std::size_t>(n) * 2 + 1] = r;
-		peak = std::max(peak, std::max(std::fabs(l), std::fabs(r)));
 	}
+
+	// Optional post-process stereo 2-pole Butterworth high-pass / low-pass
+	auto applyStereoSvf = [&](double cutoffHz, bool isHighpass)
+	{
+		if (cutoffHz <= 0.0) { return; }
+		const double fc = std::clamp(cutoffHz, 10.0, res.sampleRate * 0.45);
+		const double g = std::tan(std::numbers::pi * fc / static_cast<double>(res.sampleRate));
+		const double k = std::numbers::sqrt2; // Butterworth Q = 0.7071 -> k = 1/Q = sqrt(2)
+		const double a1 = 1.0 / (1.0 + g * (g + k));
+		const double a2 = g * a1;
+		const double a3 = g * a2;
+		double ic1[2] = {0.0, 0.0};
+		double ic2[2] = {0.0, 0.0};
+		for (int n = 0; n < renderFrames; ++n)
+		{
+			for (int ch = 0; ch < 2; ++ch)
+			{
+				const std::size_t idx = static_cast<std::size_t>(n) * 2 + ch;
+				const double v0 = interleaved[idx];
+				const double v3 = v0 - ic2[ch];
+				const double v1 = a1 * ic1[ch] + a2 * v3;
+				const double v2 = ic2[ch] + a2 * ic1[ch] + a3 * v3;
+				ic1[ch] = 2.0 * v1 - ic1[ch];
+				ic2[ch] = 2.0 * v2 - ic2[ch];
+				interleaved[idx] = static_cast<float>(isHighpass ? (v0 - k * v1 - v2) : v2);
+			}
+		}
+	};
+	applyStereoSvf(options.highpassHz, true);
+	applyStereoSvf(options.lowpassHz, false);
+
+	// Optional seamless crossfade loop: fold tail [totalFrames .. totalFrames+loopFrames) into head [0 .. loopFrames)
+	if (loopFrames > 0)
+	{
+		for (int n = 0; n < loopFrames; ++n)
+		{
+			const float u = static_cast<float>(n) / static_cast<float>(loopFrames);
+			const float wHead = 0.5f * (1.0f - std::cos(std::numbers::pi_v<float> * u));
+			const float wTail = 1.0f - wHead;
+			for (int ch = 0; ch < 2; ++ch)
+			{
+				const std::size_t headIdx = static_cast<std::size_t>(n) * 2 + ch;
+				const std::size_t tailIdx = static_cast<std::size_t>(totalFrames + n) * 2 + ch;
+				interleaved[headIdx] = interleaved[headIdx] * wHead + interleaved[tailIdx] * wTail;
+			}
+		}
+		interleaved.resize(static_cast<std::size_t>(totalFrames) * 2);
+	}
+
+	// Optional fade-in and fade-out
+	if (options.fadeInSec > 0.0)
+	{
+		const int fiFrames = std::clamp(static_cast<int>(std::llround(options.fadeInSec * res.sampleRate)), 1, totalFrames);
+		for (int n = 0; n < fiFrames; ++n)
+		{
+			const float gain = 0.5f * (1.0f - std::cos(std::numbers::pi_v<float> * n / fiFrames));
+			interleaved[static_cast<std::size_t>(n) * 2] *= gain;
+			interleaved[static_cast<std::size_t>(n) * 2 + 1] *= gain;
+		}
+	}
+	if (options.fadeOutSec > 0.0)
+	{
+		const int foFrames = std::clamp(static_cast<int>(std::llround(options.fadeOutSec * res.sampleRate)), 1, totalFrames);
+		for (int n = 0; n < foFrames; ++n)
+		{
+			const int frame = totalFrames - foFrames + n;
+			const float gain = 0.5f * (1.0f + std::cos(std::numbers::pi_v<float> * n / foFrames));
+			interleaved[static_cast<std::size_t>(frame) * 2] *= gain;
+			interleaved[static_cast<std::size_t>(frame) * 2 + 1] *= gain;
+		}
+	}
+
+	float peak = 0.0f;
+	for (float s : interleaved) { peak = std::max(peak, std::fabs(s)); }
 
 	if (options.normalize && peak > 1e-6f)
 	{

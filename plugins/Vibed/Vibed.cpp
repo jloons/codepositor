@@ -185,13 +185,17 @@ void Vibed::loadSettings(const QDomElement& elem)
 			m_randomModels[i]->loadSettings(elem, "slap" + is);
 			m_impulseModels[i]->loadSettings(elem, "impulse" + is);
 
-			int size = 0;
-			float* shp = nullptr;
-			base64::decode(elem.attribute("graph" + is), &shp, &size);
-
-			assert(size == 128 * sizeof(float));
-			m_graphModels[i]->setSamples(shp);
-			delete[] shp;
+			if (elem.hasAttribute("graph" + is) && !elem.attribute("graph" + is).isEmpty())
+			{
+				int size = 0;
+				float* shp = nullptr;
+				base64::decode(elem.attribute("graph" + is), &shp, &size);
+				if (shp && size >= static_cast<int>(128 * sizeof(float)))
+				{
+					m_graphModels[i]->setSamples(shp);
+				}
+				delete[] shp;
+			}
 		}
 	}
 }

@@ -166,20 +166,23 @@ void Xpressive::loadSettings(const QDomElement & _this) {
 	m_panning2.loadSettings(_this,"PAN2");
 	m_relTransition.loadSettings(_this,"RELTRANS");
 
-	int size = 0;
-	char * dst = 0;
-	base64::decode( _this.attribute( "W1sample"), &dst, &size );
-
-	m_rawgraphW1.setSamples( (float*) dst );
-	delete[] dst;
-	base64::decode( _this.attribute( "W2sample"), &dst, &size );
-
-	m_rawgraphW2.setSamples( (float*) dst );
-	delete[] dst;
-	base64::decode( _this.attribute( "W3sample"), &dst, &size );
-
-	m_rawgraphW3.setSamples( (float*) dst );
-	delete[] dst;
+	auto loadGraphSample = [&](const QString& attrName, graphModel& target)
+	{
+		if (!_this.hasAttribute(attrName)) { return; }
+		const QString encoded = _this.attribute(attrName);
+		if (encoded.isEmpty()) { return; }
+		int size = 0;
+		char* dst = nullptr;
+		base64::decode(encoded, &dst, &size);
+		if (dst && size >= static_cast<int>(target.length() * sizeof(float)))
+		{
+			target.setSamples(reinterpret_cast<float*>(dst));
+		}
+		delete[] dst;
+	};
+	loadGraphSample(QStringLiteral("W1sample"), m_rawgraphW1);
+	loadGraphSample(QStringLiteral("W2sample"), m_rawgraphW2);
+	loadGraphSample(QStringLiteral("W3sample"), m_rawgraphW3);
 
 	smooth(m_smoothW1.value(),&m_rawgraphW1,&m_graphW1);
 	smooth(m_smoothW2.value(),&m_rawgraphW2,&m_graphW2);

@@ -26,17 +26,22 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 
 #include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
+#include <QFile>
 #include <QFileInfo>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
 
 #include <yaml-cpp/yaml.h>
 
 #include "ConfigManager.h"
+#include "Plugin.h"
+#include "PluginFactory.h"
 #include "ProjectYamlFormat.h"
 
 namespace lmms
@@ -63,7 +68,7 @@ QString nodeStr(const YAML::Node& n, const QString& def = QString())
 	catch (...) { return def; }
 }
 
-std::vector<AssetEntry> readIndexFile(const QString& path)
+std::vector<AssetEntry> readIndexFile(const QString& path, const QString& expectedScope = QString())
 {
 	std::vector<AssetEntry> entries;
 	if (!QFileInfo::exists(path)) { return entries; }
@@ -71,6 +76,9 @@ std::vector<AssetEntry> readIndexFile(const QString& path)
 	try
 	{
 		const YAML::Node root = YAML::LoadFile(toStd(path));
+		const int fmtVer = root["format_version"] ? root["format_version"].as<int>(1) : 1;
+		// Force incremental refresh of older project caches so samples/ & presets/ prefixes are applied
+		if (expectedScope == QStringLiteral("project") && fmtVer < 2) { return entries; }
 		const YAML::Node items = root["assets"];
 		if (!items || !items.IsSequence()) { return entries; }
 
@@ -84,6 +92,7 @@ std::vector<AssetEntry> readIndexFile(const QString& path)
 			e.name = nodeStr(n["name"]);
 			e.relativePath = nodeStr(n["rel"]);
 			e.absolutePath = nodeStr(n["abs"]);
+			e.plugin = nodeStr(n["plugin"]);
 			e.mtimeSecs = n["mtime"] ? n["mtime"].as<qint64>(0) : 0;
 			e.fileSize = n["size"] ? n["size"].as<qint64>(0) : 0;
 			e.hasAcoustics = n["acoustics"] ? n["acoustics"].as<bool>(false) : false;
@@ -133,7 +142,7 @@ void writeIndexFile(const QString& path, const std::vector<AssetEntry>& entries)
 {
 	QDir().mkpath(QFileInfo(path).absolutePath());
 	YAML::Node root(YAML::NodeType::Map);
-	root["format_version"] = 1;
+	root["format_version"] = 2;
 	YAML::Node items(YAML::NodeType::Sequence);
 
 	for (const auto& e : entries)
@@ -145,6 +154,7 @@ void writeIndexFile(const QString& path, const std::vector<AssetEntry>& entries)
 		n["name"] = toStd(e.name);
 		n["rel"] = toStd(e.relativePath);
 		if (!e.absolutePath.isEmpty()) { n["abs"] = toStd(e.absolutePath); }
+		if (!e.plugin.isEmpty()) { n["plugin"] = toStd(e.plugin); }
 		n["mtime"] = e.mtimeSecs;
 		n["size"] = e.fileSize;
 		n["acoustics"] = e.hasAcoustics;
@@ -194,6 +204,116 @@ void writeIndexFile(const QString& path, const std::vector<AssetEntry>& entries)
 		sf.write("\n");
 		sf.commit();
 	}
+}
+
+QString inferPresetPlugin(const AssetEntry& e)
+{
+	if (e.kind != QStringLiteral("preset")) { return QString(); }
+	if (!e.plugin.isEmpty()) { return e.plugin.toLower(); }
+
+	const QString nameLow = e.name.toLower();
+	if (nameLow.endsWith(QStringLiteral(".xiz"))) { return QStringLiteral("zynaddsubfx"); }
+	if (nameLow.endsWith(QStringLiteral(".ds"))) { return QStringLiteral("audiofileprocessor"); }
+
+	if (!e.absolutePath.isEmpty() && QFileInfo::exists(e.absolutePath))
+	{
+		if (nameLow.endsWith(QStringLiteral(".preset.yaml")))
+		{
+			try
+			{
+				const YAML::Node node = YAML::LoadFile(toStd(e.absolutePath));
+				if (node && node.IsMap() && node["instrument"])
+				{
+					return nodeStr(node["instrument"]).trimmed().toLower();
+				}
+			}
+			catch (...) {}
+		}
+		else if (nameLow.endsWith(QStringLiteral(".xpf")))
+		{
+			QFile f(e.absolutePath);
+			if (f.open(QIODevice::ReadOnly))
+			{
+				const QString head = QString::fromUtf8(f.read(4096));
+				static const QRegularExpression instRe(QStringLiteral(R"re(<instrument\b[^>]*\bname\s*=\s*"([^"]+)")re"));
+				const auto m = instRe.match(head);
+				if (m.hasMatch())
+				{
+					return m.captured(1).trimmed().toLower();
+				}
+			}
+		}
+	}
+
+	// Fallback: map LMMS preset directory category name -> plugin descriptor name
+	static const std::map<QString, QString> s_catToPlugin = {
+		{QStringLiteral("audiofileprocessor"), QStringLiteral("audiofileprocessor")},
+		{QStringLiteral("bitinvader"), QStringLiteral("bitinvader")},
+		{QStringLiteral("freeboy"), QStringLiteral("freeboy")},
+		{QStringLiteral("gigplayer"), QStringLiteral("gigplayer")},
+		{QStringLiteral("kicker"), QStringLiteral("kicker")},
+		{QStringLiteral("lb302"), QStringLiteral("lb302")},
+		{QStringLiteral("mallets"), QStringLiteral("malletsstk")},
+		{QStringLiteral("monstro"), QStringLiteral("monstro")},
+		{QStringLiteral("nescaline"), QStringLiteral("nes")},
+		{QStringLiteral("opulenz"), QStringLiteral("opl2")},
+		{QStringLiteral("organic"), QStringLiteral("organic")},
+		{QStringLiteral("patman"), QStringLiteral("patman")},
+		{QStringLiteral("sf2player"), QStringLiteral("sf2player")},
+		{QStringLiteral("sfxr"), QStringLiteral("sfxr")},
+		{QStringLiteral("sid"), QStringLiteral("sid")},
+		{QStringLiteral("tripleoscillator"), QStringLiteral("tripleoscillator")},
+		{QStringLiteral("vibed"), QStringLiteral("vibedstrings")},
+		{QStringLiteral("watsyn"), QStringLiteral("watsyn")},
+		{QStringLiteral("xpressive"), QStringLiteral("xpressive")},
+		{QStringLiteral("zynaddsubfx"), QStringLiteral("zynaddsubfx")}
+	};
+	const QString catLow = e.category.trimmed().toLower();
+	if (const auto it = s_catToPlugin.find(catLow); it != s_catToPlugin.end())
+	{
+		return it->second;
+	}
+	return QString();
+}
+
+const std::set<QString>& installedInstrumentPlugins()
+{
+	static std::set<QString> s_installed;
+	static bool s_initialized = false;
+	if (!s_initialized)
+	{
+		s_initialized = true;
+		PluginFactory::setupSearchPaths();
+		const auto descs = getPluginFactory()->descriptors(Plugin::Type::Instrument);
+		for (const Plugin::Descriptor* d : descs)
+		{
+			if (d && d->name)
+			{
+				s_installed.insert(QString::fromUtf8(d->name).toLower());
+			}
+		}
+	}
+	return s_installed;
+}
+
+void populateAvailability(AssetEntry& e)
+{
+	if (e.kind != QStringLiteral("preset"))
+	{
+		e.available = true;
+		return;
+	}
+	if (e.plugin.isEmpty())
+	{
+		e.plugin = inferPresetPlugin(e);
+	}
+	if (e.plugin.isEmpty())
+	{
+		e.available = true;
+		return;
+	}
+	const auto& installed = installedInstrumentPlugins();
+	e.available = installed.empty() || installed.count(e.plugin.toLower()) > 0;
 }
 
 void inferMetadataTags(AssetEntry& e)
@@ -257,7 +377,7 @@ std::vector<AssetEntry> AssetIndex::updateTierIndex(const QString& indexFilePath
 	std::map<QString, AssetEntry> existing;
 	if (!forceRebuild)
 	{
-		for (auto& e : readIndexFile(indexFilePath))
+		for (auto& e : readIndexFile(indexFilePath, scope))
 		{
 			existing[e.absolutePath.isEmpty() ? e.relativePath : e.absolutePath] = std::move(e);
 		}
@@ -291,13 +411,28 @@ std::vector<AssetEntry> AssetIndex::updateTierIndex(const QString& indexFilePath
 			e.scope = scope;
 			e.kind = kind;
 			e.absolutePath = absPath;
-			e.relativePath = base.relativeFilePath(absPath);
+			const QString relInsideRoot = base.relativeFilePath(absPath);
+			if (scope == QStringLiteral("project"))
+			{
+				const QString prefix = (kind == QStringLiteral("sample"))
+					? QStringLiteral("samples/")
+					: QStringLiteral("presets/");
+				e.relativePath = relInsideRoot.startsWith(prefix) ? relInsideRoot : (prefix + relInsideRoot);
+			}
+			else
+			{
+				e.relativePath = relInsideRoot;
+			}
 			e.name = fi.fileName();
-			e.category = e.relativePath.contains(QLatin1Char('/'))
-				? e.relativePath.section(QLatin1Char('/'), 0, 0)
+			e.category = relInsideRoot.contains(QLatin1Char('/'))
+				? relInsideRoot.section(QLatin1Char('/'), 0, 0)
 				: kind;
 			e.mtimeSecs = mtime;
 			e.fileSize = fsize;
+			if (kind == QStringLiteral("preset"))
+			{
+				e.plugin = inferPresetPlugin(e);
+			}
 
 			if (kind == QStringLiteral("sample") && analyzeAudio)
 			{
@@ -403,8 +538,10 @@ std::vector<AssetEntry> AssetIndex::searchAssets(const AssetSearchQuery& q, cons
 	const QString catLower = q.category.trimmed().toLower();
 	const QString brightLower = q.brightness.trimmed().toLower();
 
-	for (const auto& e : all)
+	for (AssetEntry e : all)
 	{
+		populateAvailability(e);
+		if (!q.includeUnavailable && !e.available) { continue; }
 		if (!q.scope.isEmpty() && e.scope != q.scope) { continue; }
 		if (!q.kind.isEmpty() && e.kind != q.kind) { continue; }
 		if (!catLower.isEmpty() && !e.category.toLower().contains(catLower)
@@ -460,8 +597,10 @@ std::vector<AssetMatchResult> AssetIndex::matchAssets(const QString& referenceAu
 	const auto all = loadMergedIndex(projectDir, true, true, false);
 	const QString catLower = categoryFilter.trimmed().toLower();
 
-	for (const auto& e : all)
+	for (AssetEntry e : all)
 	{
+		populateAvailability(e);
+		if (!e.available) { continue; }
 		if (!e.hasAcoustics) { continue; }
 		if (!kindFilter.isEmpty() && e.kind != kindFilter) { continue; }
 		if (!catLower.isEmpty() && !e.category.toLower().contains(catLower)

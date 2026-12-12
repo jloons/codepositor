@@ -73,12 +73,17 @@ void WaveShaperControls::loadSettings( const QDomElement & _this )
 	m_clipModel.loadSettings( _this, "clipInput" );
 
 //load waveshape
-	int size = 0;
-	char * dst = 0;
-	base64::decode( _this.attribute( "waveShape"), &dst, &size );
-
-	m_wavegraphModel.setSamples( (float*) dst );
-	delete[] dst;
+	if (_this.hasAttribute("waveShape") && !_this.attribute("waveShape").isEmpty())
+	{
+		int size = 0;
+		char* dst = nullptr;
+		base64::decode(_this.attribute("waveShape"), &dst, &size);
+		if (dst && size >= static_cast<int>(m_wavegraphModel.length() * sizeof(float)))
+		{
+			m_wavegraphModel.setSamples(reinterpret_cast<float*>(dst));
+		}
+		delete[] dst;
+	}
 
 }
 

@@ -164,6 +164,58 @@ private slots:
 		QCOMPARE(recompiled.bpm, 87.0f);
 		QVERIFY(!recompiled.compiledXml.isEmpty());
 	}
+
+	void sampleValidationCycleDetectionAndGroove()
+	{
+		using namespace lmms;
+
+		QTemporaryDir tmp;
+		QVERIFY(tmp.isValid());
+		const QString projDir = tmp.filePath("strict-checks");
+		QVERIFY(ProjectYamlFormat::scaffoldProject(projDir, QStringLiteral("StrictChecks")));
+
+		// Check SKILL.md uses uppercase O1/O2
+		QFile skillFile(QDir(projDir).filePath("SKILL.md"));
+		QVERIFY(skillFile.open(QIODevice::ReadOnly | QIODevice::Text));
+		const QString skillText = QString::fromUtf8(skillFile.readAll());
+		QVERIFY(skillText.contains(QStringLiteral("O1:")));
+		QVERIFY(!skillText.contains(QStringLiteral("o1:")));
+
+		// Test groove CLI helper on starter clip
+		const QString clipPath = QDir(projDir).filePath("tracks/01_synth/clips/01_intro.yaml");
+		int modified = 0;
+		QString err;
+		QVERIFY2(ProjectYamlFormat::applyGrooveToClipFile(clipPath, 0.62, 6.0, 8, 120.0,
+			QStringLiteral("1/8"), 42u, &modified, &err), qPrintable(err));
+		QVERIFY(modified > 0);
+
+		// Introduce a mixer send cycle and missing sample src
+		QFile m1(QDir(projDir).filePath("mixer/01_a.yaml"));
+		QVERIFY(m1.open(QIODevice::WriteOnly | QIODevice::Text));
+		m1.write("index: 1\nname: A\nvolume: 1.0\nsends:\n  - {channel: 2, amount: 1.0}\n");
+		m1.close();
+		QFile m2(QDir(projDir).filePath("mixer/02_b.yaml"));
+		QVERIFY(m2.open(QIODevice::WriteOnly | QIODevice::Text));
+		m2.write("index: 2\nname: B\nvolume: 1.0\nsends:\n  - {channel: 1, amount: 1.0}\n");
+		m2.close();
+
+		QFile tf(QDir(projDir).filePath("tracks/01_synth/track.yaml"));
+		QVERIFY(tf.open(QIODevice::WriteOnly | QIODevice::Text));
+		tf.write("name: Missing Sampler\ntype: instrument\ninstrument: audiofileprocessor\nparams:\n  src: samples/missing.wav\n");
+		tf.close();
+
+		const YamlCompileResult compiled = ProjectYamlFormat::compileProject(projDir, false);
+		QVERIFY(!compiled.ok);
+		bool sawCycle = false;
+		bool sawMissing = false;
+		for (const auto& d : compiled.diagnostics)
+		{
+			if (d.message.contains(QStringLiteral("Cycle detected"))) { sawCycle = true; }
+			if (d.message.contains(QStringLiteral("missing.wav"))) { sawMissing = true; }
+		}
+		QVERIFY(sawCycle);
+		QVERIFY(sawMissing);
+	}
 };
 
 QTEST_GUILESS_MAIN(ProjectYamlFormatTest)

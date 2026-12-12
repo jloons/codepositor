@@ -551,19 +551,22 @@ void WatsynInstrument::loadSettings( const QDomElement & _this )
 	b2_rtune.loadSettings( _this, "b2_rtune" );
 
 	// load graphs
-	int size = 0;
-	char * dst = 0;
-
-	base64::decode( _this.attribute( "a1_wave"), &dst, &size );
-	a1_graph.setSamples( (float*) dst );
-	base64::decode( _this.attribute( "a2_wave"), &dst, &size );
-	a2_graph.setSamples( (float*) dst );
-	base64::decode( _this.attribute( "b1_wave"), &dst, &size );
-	b1_graph.setSamples( (float*) dst );
-	base64::decode( _this.attribute( "b2_wave"), &dst, &size );
-	b2_graph.setSamples( (float*) dst );
-
-	delete[] dst;
+	auto loadWave = [&](const char* attr, graphModel& g)
+	{
+		if (!_this.hasAttribute(attr) || _this.attribute(attr).isEmpty()) { return; }
+		int size = 0;
+		char* dst = nullptr;
+		base64::decode(_this.attribute(attr), &dst, &size);
+		if (dst && size >= static_cast<int>(g.length() * sizeof(float)))
+		{
+			g.setSamples(reinterpret_cast<float*>(dst));
+		}
+		delete[] dst;
+	};
+	loadWave("a1_wave", a1_graph);
+	loadWave("a2_wave", a2_graph);
+	loadWave("b1_wave", b1_graph);
+	loadWave("b2_wave", b2_graph);
 
 	m_abmix.loadSettings( _this, "abmix" );
 

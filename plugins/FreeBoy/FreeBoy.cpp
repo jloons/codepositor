@@ -206,10 +206,17 @@ void FreeBoyInstrument::loadSettings( const QDomElement & _this )
 	m_trebleModel.loadSettings( _this, "Treble" );
 	m_bassModel.loadSettings( _this, "Bass" );
 
-	int size = 0;
-	char * dst = 0;
-	base64::decode( _this.attribute( "sampleShape"), &dst, &size );
-	m_graphModel.setSamples( (float*) dst );
+	if (_this.hasAttribute("sampleShape") && !_this.attribute("sampleShape").isEmpty())
+	{
+		int size = 0;
+		char* dst = nullptr;
+		base64::decode(_this.attribute("sampleShape"), &dst, &size);
+		if (dst && size >= static_cast<int>(m_graphModel.length() * sizeof(float)))
+		{
+			m_graphModel.setSamples(reinterpret_cast<float*>(dst));
+		}
+		delete[] dst;
+	}
 }
 
 QString FreeBoyInstrument::nodeName() const

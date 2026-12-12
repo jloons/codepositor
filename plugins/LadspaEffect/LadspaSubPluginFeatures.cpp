@@ -108,6 +108,7 @@ void LadspaSubPluginFeatures::listSubPluginKeys(
 						const Plugin::Descriptor * _desc, KeyList & _kl ) const
 {
 	Ladspa2LMMS * lm = Engine::getLADSPAManager();
+	if (!lm) { return; }
 
 	l_sortable_plugin_t plugins;
 	switch( m_type )

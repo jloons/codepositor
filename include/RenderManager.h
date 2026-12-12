@@ -26,7 +26,9 @@
 #ifndef LMMS_RENDER_MANAGER_H
 #define LMMS_RENDER_MANAGER_H
 
+#include <map>
 #include <memory>
+#include <vector>
 
 #include "ProjectRenderer.h"
 #include "OutputSettings.h"
@@ -52,6 +54,10 @@ public:
 
 	void abortProcessing();
 
+	/// Optional map of Track* -> filesystem slug (used for clean stem filenames like 01_rhodes.wav)
+	void setTrackSlugs(std::map<const Track*, QString> slugs) { m_trackSlugs = std::move(slugs); }
+	const std::vector<std::pair<QString, QString>>& renderedStems() const { return m_renderedStems; }
+
 signals:
 	void progressChanged( int );
 	void finished();
@@ -74,6 +80,8 @@ private:
 
 	std::vector<Track*> m_tracksToRender;
 	std::vector<Track*> m_unmuted;
+	std::map<const Track*, QString> m_trackSlugs;
+	std::vector<std::pair<QString, QString>> m_renderedStems; // (slug, filePath)
 } ;
 
 

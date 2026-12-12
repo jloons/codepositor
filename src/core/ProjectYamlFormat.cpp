@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <set>
 #include <sstream>
@@ -511,6 +512,71 @@ void collectSemanticIds(const QDomElement& elem, const QString& prefix, std::map
 	}
 }
 
+QString resolveSamplePath(const QString& projectRoot, const QString& src, bool* usedBareProjectFallback = nullptr)
+{
+	if (usedBareProjectFallback) { *usedBareProjectFallback = false; }
+	if (src.isEmpty()) { return QString(); }
+
+	const QFileInfo direct(src);
+	if (direct.isAbsolute() && direct.exists()) { return direct.absoluteFilePath(); }
+
+	const QString inProj = QDir(projectRoot).filePath(src);
+	if (QFileInfo::exists(inProj)) { return QFileInfo(inProj).absoluteFilePath(); }
+
+	if (!src.startsWith(QStringLiteral("samples/")))
+	{
+		const QString inProjSamples = QDir(projectRoot).filePath(QStringLiteral("samples/") + src);
+		if (QFileInfo::exists(inProjSamples))
+		{
+			if (usedBareProjectFallback) { *usedBareProjectFallback = true; }
+			return QFileInfo(inProjSamples).absoluteFilePath();
+		}
+	}
+
+	const QString inGlobal = QDir(ProjectYamlFormat::globalSamplesDir()).filePath(src);
+	if (QFileInfo::exists(inGlobal)) { return QFileInfo(inGlobal).absoluteFilePath(); }
+
+	if (ConfigManager::inst())
+	{
+		const QString inUser = QDir(ConfigManager::inst()->userSamplesDir()).filePath(src);
+		if (QFileInfo::exists(inUser)) { return QFileInfo(inUser).absoluteFilePath(); }
+
+		const QString inFactory = QDir(ConfigManager::inst()->factorySamplesDir()).filePath(src);
+		if (QFileInfo::exists(inFactory)) { return QFileInfo(inFactory).absoluteFilePath(); }
+	}
+	return QString();
+}
+
+uint32_t nextGrooveRand(uint32_t& state)
+{
+	uint32_t x = state ? state : 0x9E3779B9u;
+	x ^= x << 13;
+	x ^= x >> 17;
+	x ^= x << 5;
+	state = x;
+	return x;
+}
+
+double grooveRandSigned(uint32_t& state)
+{
+	return (static_cast<double>(nextGrooveRand(state)) / 2147483647.5) - 1.0;
+}
+
+tick_t applySwingToTick(tick_t pos, double swing, tick_t gridTicks)
+{
+	if (swing <= 0.5001 || gridTicks <= 0) { return pos; }
+	const tick_t pairTicks = gridTicks * 2;
+	const tick_t rem = pos % pairTicks;
+	// Match offbeat notes within +-2 ticks of the half-pair grid point
+	if (std::abs(rem - gridTicks) <= 2)
+	{
+		const double clampedSwing = std::clamp(swing, 0.5, 0.75);
+		const tick_t shift = static_cast<tick_t>(std::llround((clampedSwing - 0.5) * static_cast<double>(pairTicks)));
+		return std::max<tick_t>(0, pos + shift);
+	}
+	return pos;
+}
+
 QString resolvePresetPath(const QString& projectRoot, const QString& presetRef)
 {
 	const QFileInfo direct(presetRef);
@@ -690,30 +756,149 @@ YAML::Node clipDomToYaml(const QDomElement& clipElem, const TimeSig& sig,
 QString defaultSkillMd()
 {
 	return QStringLiteral(
-		"# Codepositor AI Agent Skill\n\n"
-		"This directory is a **Codepositor** project-as-code music repository. Every musical element is defined in\n"
-		"clean YAML files under `project.yaml`, `mixer/`, `tracks/`, `patterns/`, `presets/`, and `samples/`.\n\n"
-		"## Core Workflow\n"
-		"1. **Understand the project**: `codepositor inspect .`\n"
-		"2. **Discover sounds & plugins**:\n"
-		"   - `codepositor search-assets --kind sample --category drums --query kick`\n"
-		"   - `codepositor list-instruments` / `codepositor list-effects`\n"
-		"   - `codepositor describe-plugin tripleoscillator`\n"
-		"3. **Compute exact music theory**:\n"
-		"   - `codepositor theory scale \"F# minor\" --octave 3-5`\n"
-		"   - `codepositor theory chord \"Cmaj9\" --octave 4`\n"
-		"4. **Edit YAML files directly** (`project.yaml`, `tracks/<slug>/track.yaml`, `tracks/<slug>/clips/" "*.yaml`, `mixer/" "*.yaml`).\n"
-		"5. **Validate granularly**: `codepositor validate .` (or `--file tracks/01_synth/clips/intro.yaml`).\n"
+		"# Codepositor — AI Agent Music Production Skill\n\n"
+		"You are working inside a **Codepositor** project directory. Every musical element of the song—tempo, key, mixer routing, instruments, effects, patterns, MIDI clips, per-note detune curves, groove/humanization, and automations—is stored as clean, modular YAML files. The `codepositor` CLI is your compiler, debugger, synthesizer, audio analyzer, and build tool.\n\n"
+		"> **Output format**: All `codepositor` inspection and analysis commands output **compact YAML by default** (pass `--json` if you need JSON). Internal logs are suppressed by default (pass `--verbose` to print them to `stderr`).\n\n"
+		"---\n\n"
+		"## 1. Project Layout\n\n"
+		"```text\n"
+		"<project-root>/\n"
+		"├── project.yaml                # Global BPM, time_signature, optional key, master_volume, tracks order\n"
+		"├── mixer/\n"
+		"│   └── 00_master.yaml          # Mixer channels (index, volume, sends, fx_chain)\n"
+		"├── tracks/\n"
+		"│   └── <slug>/\n"
+		"│       ├── track.yaml          # Instrument (or preset ref), params, eldata, fx_chain, mixer_channel\n"
+		"│       └── clips/\n"
+		"│           └── <clip>.yaml     # MIDI notes (with optional detune/swing/humanize), automation points, or sample refs\n"
+		"├── presets/                    # Project-local reusable presets (*.preset.yaml)\n"
+		"├── samples/                    # Project-local audio assets (.wav, .ogg, .flac)\n"
+		"├── blobs/                      # Opaque plugin binary chunks / large XML subtrees\n"
+		"└── .codepositor-ui.yaml        # GUI window geometry (gitignored)\n"
+		"```\n\n"
+		"---\n\n"
+		"## 2. Standard Agent Composition Loop\n\n"
+		"1. **Inspect the project & YAML schemas**:\n"
+		"   ```bash\n"
+		"   codepositor inspect .\n"
+		"   codepositor schema                  # Concise YAML reference for project/track/clip/mixer/fx/preset\n"
+		"   ```\n"
+		"2. **Discover sounds & plugins before guessing names**:\n"
+		"   ```bash\n"
+		"   codepositor search-assets --kind sample --category drums --query kick --sub-min 0.5 --decay-max 300\n"
+		"   codepositor search-assets --kind preset --query bass\n"
+		"   codepositor list-instruments\n"
+		"   codepositor list-effects\n"
+		"   codepositor describe-plugin tripleoscillator --yaml-snippet\n"
+		"   codepositor describe-plugin reverbsc --yaml-snippet\n"
+		"   ```\n"
+		"3. **Verify exact music theory & voice-leading**:\n"
+		"   ```bash\n"
+		"   codepositor theory scale \"D dorian\" --octave 2-5\n"
+		"   codepositor theory chord \"A7b9\" --octave 3\n"
+		"   codepositor theory progression \"Dm9 G13 Cmaj9 A7b9\" --voice-lead --range C3-G4\n"
+		"   ```\n"
+		"4. **Edit YAML files directly**:\n"
+		"   - Positions use 1-based `bar:beat` (`\"1:1\"`, `\"1:1.5\"`, `\"2:3\"`), bars (`\"4b\"`), fractions (`\"1/8\"`, `\"1/8.\"`, `\"1/8t\"`), or raw ticks (`\"96t\"`).\n"
+		"   - Pitches use standard note names (`C4`, `F#3`, `Bb5`).\n"
+		"   - Optional clip groove: `swing: 0.62`, `humanize_timing_ms: 8`, `humanize_vel: 6`, or bake via `codepositor groove <clip.yaml>`.\n"
+		"5. **Validate granularly & strictly**:\n"
+		"   ```bash\n"
+		"   codepositor validate . --file tracks/01_synth/clips/01_intro.yaml\n"
+		"   codepositor validate . --strict     # Verifies sample paths, installed plugins, param names & mixer cycles\n"
+		"   ```\n"
 		"6. **Build & verify audio**:\n"
-		"   - Fast slice render: `codepositor render . --bars 1-4 -o /tmp/preview.wav`\n"
-		"   - Full export: `codepositor render . -o dist/song.wav`\n"
-		"   - Audio metrics: `codepositor analyze /tmp/preview.wav`\n"
-		"   - Match a reference sound/FX: `codepositor compare /tmp/preview.wav ref.wav`\n\n"
-		"## Sound Design & Custom Resources\n"
-		"- Save reusable presets: `codepositor preset save <track-slug> <name> [--global]`\n"
-		"- Write real-time math-formula instruments using the built-in `xpressive` synth (`o1`, `o2`, `w1..w3`, `a1..a3`).\n"
-		"- Synthesize procedural WAV samples via `codepositor synth \"sin(2*pi*110*t)*exp(-8*t)\" -o samples/sub_kick.wav --duration 0.4`.\n"
-		"- Import external MIDI or stems: `codepositor import-midi <file.mid> --track <slug>` and `codepositor analyze-ref <stem.wav> --role melody|bass|drums|chords`.\n"
+		"   ```bash\n"
+		"   # Fast partial render (supports --preroll 1b so long sustained notes/tails ring into --bars)\n"
+		"   codepositor render . --bars 5-8 --preroll 1b --tracks 01_synth -o /tmp/preview.wav\n"
+		"   codepositor analyze /tmp/preview.wav\n"
+		"   # Single-command mix + per-track stem metrics table\n"
+		"   codepositor mix-report . --bars 5-8\n"
+		"   # Full export & clean slug-named stems\n"
+		"   codepositor render . -o dist/song.wav\n"
+		"   codepositor render . --stems -o dist/stems/\n"
+		"   ```\n\n"
+		"---\n\n"
+		"## 3. YAML Cheat Sheet\n\n"
+		"### Track (`tracks/<slug>/track.yaml`)\n"
+		"```yaml\n"
+		"name: Warm Keys\n"
+		"type: instrument\n"
+		"instrument: tripleoscillator\n"
+		"vol: 70\n"
+		"pan: 0\n"
+		"base_note: A3        # Use base_note: C4 for audiofileprocessor drums/one-shots!\n"
+		"mixer_channel: 1\n"
+		"params:\n"
+		"  wavetype0: 2       # 0=sine, 1=triangle, 2=saw, 3=square, 4=moogsaw, 5=exp, 6=noise, 7=user\n"
+		"  vol0: 55\n"
+		"eldata:\n"
+		"  attrs:\n"
+		"    fwet: 1          # 1 enables the filter! 0 bypasses it\n"
+		"    ftype: 0         # 0=LowPass, 1=HiPass, 2=BandPassCSG, 3=BandPassCZPG, 4=Notch, 5=AllPass, 6=Moog, 7=2xLowPass\n"
+		"    fcut: 2400       # Hz\n"
+		"    fres: 0.7\n"
+		"  children:\n"
+		"    - tag: elvol\n"
+		"      attrs: {amt: 1, att: 0.01, dec: 0.4, sust: 0.6, rel: 0.35}\n"
+		"fx_chain:\n"
+		"  enabled: true\n"
+		"  effects:\n"
+		"    - name: reverbsc\n"
+		"      on: true\n"
+		"      wet: 0.25\n"
+		"      controls:\n"
+		"        - tag: ReverbSCControls\n"
+		"          attrs: {size: 0.78, color: 6500, input_gain: 0, output_gain: 0}\n"
+		"```\n\n"
+		"### Native Effect Control Tags (use `codepositor describe-plugin <fx> --yaml-snippet`)\n"
+		"- `reverbsc` → `ReverbSCControls` | `delay` → `Delay` | `compressor` → `CompressorControls`\n"
+		"- `stereoenhancer` → `stereoenhancercontrols` | `eq` → `Eq` | `waveshaper` → `waveshapercontrols`\n"
+		"- `bassbooster` → `bassboostercontrols` | `amplifier` → `AmplifierControls`\n\n"
+		"### Mixer Channel (`mixer/01_keys.yaml`)\n"
+		"```yaml\n"
+		"index: 1\n"
+		"name: Keys\n"
+		"volume: 0.9\n"
+		"fx_chain:\n"
+		"  enabled: true\n"
+		"  effects:\n"
+		"    - name: stereoenhancer\n"
+		"      on: true\n"
+		"      wet: 0.5\n"
+		"      controls:\n"
+		"        - tag: stereoenhancercontrols\n"
+		"          attrs: {width: 45}\n"
+		"sends:\n"
+		"  - channel: 0\n"
+		"    amount: 1.0\n"
+		"```\n\n"
+		"### Asset Paths\n"
+		"- Project-local samples: `src: samples/<file>.wav` (matches `search-assets --scope project`).\n"
+		"- Factory samples: `src: drums/<file>.ogg` (e.g., `drums/kick01.ogg`).\n"
+		"- For drums/one-shots in `audiofileprocessor`, set `base_note: C4` and trigger on `C4`.\n\n"
+		"---\n\n"
+		"## 4. Sound Design: `xpressive` vs `synth` & Presets\n\n"
+		"- **Real-time formula synth (`xpressive`)**: Parameter keys are **UPPERCASE** (`O1`, `O2`, `PAN1`, `PAN2`, `A1..A3`, `RELTRANS`). Uses phase cycles in `[0,1]` (`sinew(t*f)`):\n"
+		"  ```yaml\n"
+		"  instrument: xpressive\n"
+		"  params:\n"
+		"    O1: \"sinew(t*f + 0.35*sinew(2*t*f)) * exp(-2.5*t)\"\n"
+		"    O2: \"sinew(t*f*1.003 + 0.35*sinew(2*t*f)) * exp(-2.5*t)\"\n"
+		"  ```\n"
+		"- **Procedural WAV generator (`synth`)**: Uses radians (`sin(tau*f*t)`) plus `sinew`, `saww`, `squarew`, `trianglew`, `env(att,dec)`, `noise()`, `pink()`, `lp(x,hz,q)`, `hp(x,hz,q)`, `bp(x,hz,q)`, `tanh`, `clamp`, and post-FX flags `--lowpass`, `--highpass`, `--fade-in`, `--fade-out`, `--fade-loop`:\n"
+		"  ```bash\n"
+		"  codepositor synth \"sin(tau*(140*exp(-22*t)+48)*t)*env(0.002,0.18)\" -o samples/kick.wav --duration 0.45\n"
+		"  codepositor synth \"lp(pink(),1200)*0.3\" --expr-r \"lp(pink(),1200)*0.3\" -o samples/vinyl.wav --duration 4.0 --fade-loop 0.25\n"
+		"  ```\n"
+		"- **Reusable presets**: `codepositor preset save <track-slug> \"My Patch\" [--global]` → reference via `preset: presets/my_patch.preset.yaml`.\n\n"
+		"---\n\n"
+		"## 5. Audio Engineering & Verification Targets\n\n"
+		"- **Headroom**: `clipping_samples: 0`, master `peak_db` between `-1.0` and `-3.0 dB`, `lufs_approx_db` around `-14` to `-20 dB` (genre-dependent).\n"
+		"- **Stereo image**: Master `lr_correlation > 0.5`; bass/sub tracks mono (`stereo_width < 0.05`).\n"
+		"- **Spectral centroid guide**: Lofi/jazz `900–1600 Hz`; warm indie/R&B `1400–2400 Hz`; pop/EDM `2000–3500 Hz`.\n"
+		"- **Reference matching**: `codepositor analyze-ref <ref.wav> --role auto|melody|bass|drums|chords`, `match-assets`, and `compare <cand.wav> <ref.wav>` (all deltas are `candidate - reference`).\n"
+		"- **Note about `--bars`**: Sustained notes starting before the slice start bar need `--preroll 1b` (or higher) so they sound naturally inside the rendered window.\n"
 	);
 }
 
@@ -856,6 +1041,31 @@ QDomElement ProjectYamlFormat::compileClipFileToDom(const QString& projectRoot, 
 		const bool beatClip = node["beat_clip"] ? node["beat_clip"].as<bool>(false) : false;
 		el.setAttribute(QStringLiteral("type"), beatClip ? 0 : 1);
 		if (node["color"]) { el.setAttribute(QStringLiteral("color"), nodeToQString(node["color"])); }
+		el.setAttribute(QStringLiteral("_source_file"), clipFilePath);
+
+		// Optional declarative groove/humanization at clip level
+		const double swing = node["swing"] ? node["swing"].as<double>(0.5) : 0.5;
+		const QString swingGridStr = nodeToQString(node["swing_grid"], QStringLiteral("1/8"));
+		const tick_t swingGridTicks = MusicalNotation::parseDuration(swingGridStr, sig).value_or(24);
+		const double humTimingMs = node["humanize_timing_ms"] ? node["humanize_timing_ms"].as<double>(0.0) : 0.0;
+		const int humVel = node["humanize_vel"] ? node["humanize_vel"].as<int>(0) : 0;
+		uint32_t grooveSeed = node["humanize_seed"]
+			? static_cast<uint32_t>(node["humanize_seed"].as<int>(1337))
+			: static_cast<uint32_t>(qHash(clipName) ^ 0xA5A55A5Au);
+		// Estimate ticks per ms using project BPM if available (fallback 120 BPM)
+		double projectBpm = 120.0;
+		if (humTimingMs > 0.0)
+		{
+			const QString manifestPath = QDir(projectRoot).filePath(QString::fromLatin1(RootManifestName));
+			if (QFileInfo::exists(manifestPath))
+			{
+				std::vector<YamlDiagnostic> ignored;
+				const YAML::Node root = loadYamlSafe(manifestPath, ignored);
+				if (root && root.IsMap() && root["bpm"]) { projectBpm = std::max(20.0, root["bpm"].as<double>(120.0)); }
+			}
+		}
+		const double ticksPerMs = (projectBpm / 60000.0) * (DefaultTicksPerBar / 4.0);
+		const double maxTimingTicks = std::max(0.0, humTimingMs * ticksPerMs);
 
 		if (const YAML::Node notes = node["notes"]; notes)
 		{
@@ -894,11 +1104,22 @@ QDomElement ProjectYamlFormat::compileClipFileToDom(const QString& projectRoot, 
 							QStringLiteral("Invalid note duration 'len': '%1'").arg(nodeToQString(n["len"])));
 						continue;
 					}
-					const int vel = std::clamp(n["vel"] ? n["vel"].as<int>(100) : 100, 0, 200);
+					tick_t finalPos = applySwingToTick(*nPos, swing, swingGridTicks);
+					if (maxTimingTicks > 0.0)
+					{
+						finalPos = std::max<tick_t>(0,
+							finalPos + static_cast<tick_t>(std::llround(grooveRandSigned(grooveSeed) * maxTimingTicks)));
+					}
+					int vel = n["vel"] ? n["vel"].as<int>(100) : 100;
+					if (humVel > 0)
+					{
+						vel += static_cast<int>(std::llround(grooveRandSigned(grooveSeed) * humVel));
+					}
+					vel = std::clamp(vel, 1, 200);
 					const int pan = std::clamp(n["pan"] ? n["pan"].as<int>(0) : 0, -100, 100);
 
 					QDomElement noteEl = doc.createElement(QStringLiteral("note"));
-					noteEl.setAttribute(QStringLiteral("pos"), *nPos);
+					noteEl.setAttribute(QStringLiteral("pos"), finalPos);
 					noteEl.setAttribute(QStringLiteral("key"), *nKey);
 					noteEl.setAttribute(QStringLiteral("len"), *nLen);
 					noteEl.setAttribute(QStringLiteral("vol"), vel);
@@ -995,14 +1216,30 @@ QDomElement ProjectYamlFormat::compileClipFileToDom(const QString& projectRoot, 
 		el.setAttribute(QStringLiteral("len"), len);
 		el.setAttribute(QStringLiteral("muted"), muted ? 1 : 0);
 		const QString src = nodeToQString(node["src"]);
-		el.setAttribute(QStringLiteral("src"), src);
-		if (!src.isEmpty() && src.startsWith(QStringLiteral("samples/")))
+		if (!src.isEmpty())
 		{
-			if (!QFileInfo::exists(QDir(projectRoot).filePath(src)))
+			bool bareFallback = false;
+			const QString resolved = resolveSamplePath(projectRoot, src, &bareFallback);
+			if (resolved.isEmpty())
 			{
-				addNodeWarning(diagnostics, clipFilePath, node["src"],
-					QStringLiteral("Project sample not found: ") + src);
+				addNodeError(diagnostics, clipFilePath, node["src"],
+					QStringLiteral("Sample file not found: '%1' (use 'samples/<file>' for project samples or a valid factory sample path)")
+						.arg(src));
+				el.setAttribute(QStringLiteral("src"), src);
 			}
+			else
+			{
+				if (bareFallback)
+				{
+					addNodeWarning(diagnostics, clipFilePath, node["src"],
+						QStringLiteral("Resolved sample '%1' to 'samples/%1'; prefer explicit 'samples/%1'").arg(src));
+				}
+				el.setAttribute(QStringLiteral("src"), resolved);
+			}
+		}
+		else
+		{
+			el.setAttribute(QStringLiteral("src"), src);
 		}
 		if (node["offset"])
 		{
@@ -1141,6 +1378,33 @@ QDomElement ProjectYamlFormat::compileTrackDirToDom(const QString& projectRoot, 
 		};
 		if (presetNode && presetNode["params"]) { applyParams(presetNode["params"]); }
 		if (node["params"]) { applyParams(node["params"]); }
+
+		// Resolve & validate audiofileprocessor `src` sample path so rendering works from any CWD
+		if (instName.toLower() == QStringLiteral("audiofileprocessor") && instBody.hasAttribute(QStringLiteral("src")))
+		{
+			const QString rawSrc = instBody.attribute(QStringLiteral("src"));
+			if (!rawSrc.isEmpty())
+			{
+				bool bareFallback = false;
+				const QString resolved = resolveSamplePath(projectRoot, rawSrc, &bareFallback);
+				const YAML::Node srcNode = (node["params"] && node["params"]["src"]) ? node["params"]["src"] : node;
+				if (resolved.isEmpty())
+				{
+					addNodeError(diagnostics, trackFile, srcNode,
+						QStringLiteral("Sample file not found for audiofileprocessor: '%1' (expected 'samples/<file>' or factory sample path)")
+							.arg(rawSrc));
+				}
+				else
+				{
+					if (bareFallback)
+					{
+						addNodeWarning(diagnostics, trackFile, srcNode,
+							QStringLiteral("Resolved sample '%1' to 'samples/%1'; prefer explicit 'samples/%1'").arg(rawSrc));
+					}
+					instBody.setAttribute(QStringLiteral("src"), resolved);
+				}
+			}
+		}
 
 		instWrapper.appendChild(instBody);
 		itEl.appendChild(instWrapper);
@@ -1345,7 +1609,11 @@ YamlCompileResult ProjectYamlFormat::compileFile(const QString& projectRoot, con
 			if (tn && tn["type"]) { trackType = nodeToQString(tn["type"], trackType); }
 		}
 		QDomElement el = compileClipFileToDom(res.projectRoot, absFile, trackType, sig, doc, res.diagnostics);
-		if (!el.isNull()) { doc.appendChild(el); }
+		if (!el.isNull())
+		{
+			el.removeAttribute(QStringLiteral("_source_file"));
+			doc.appendChild(el);
+		}
 	}
 	else if (fi.fileName().endsWith(QStringLiteral(".preset.yaml")))
 	{
@@ -1441,6 +1709,8 @@ YamlCompileResult ProjectYamlFormat::compileProject(const QString& projectPath, 
 	// Compile mixer channels
 	QDomElement mixerEl = dataFile.createElement(QStringLiteral("mixer"));
 	std::set<int> validMixerIndices = {0};
+	std::map<int, QString> mixerIndexToFile;
+	std::map<int, std::vector<int>> mixerSendGraph;
 	const QDir mixerDir(QDir(res.projectRoot).filePath(QStringLiteral("mixer")));
 	if (mixerDir.exists())
 	{
@@ -1448,12 +1718,71 @@ YamlCompileResult ProjectYamlFormat::compileProject(const QString& projectPath, 
 			QDir::Files, QDir::Name);
 		for (const QString& mf : mixerFiles)
 		{
-			QDomElement chEl = compileMixerChannelToDom(res.projectRoot, mixerDir.filePath(mf),
-				dataFile, res.diagnostics);
+			const QString mPath = mixerDir.filePath(mf);
+			QDomElement chEl = compileMixerChannelToDom(res.projectRoot, mPath, dataFile, res.diagnostics);
 			if (!chEl.isNull())
 			{
-				validMixerIndices.insert(chEl.attribute(QStringLiteral("num")).toInt());
+				const int chIdx = chEl.attribute(QStringLiteral("num")).toInt();
+				validMixerIndices.insert(chIdx);
+				mixerIndexToFile[chIdx] = mPath;
+				for (QDomElement s = chEl.firstChildElement(QStringLiteral("send"));
+					!s.isNull();
+					s = s.nextSiblingElement(QStringLiteral("send")))
+				{
+					mixerSendGraph[chIdx].push_back(s.attribute(QStringLiteral("channel")).toInt());
+				}
 				mixerEl.appendChild(chEl);
+			}
+		}
+	}
+	// Validate mixer sends: check missing targets, outgoing master sends, and routing cycles
+	for (const auto& [srcCh, targets] : mixerSendGraph)
+	{
+		const QString& srcFile = mixerIndexToFile[srcCh];
+		if (srcCh == 0 && !targets.empty())
+		{
+			addDiagnostic(res.diagnostics, YamlDiagnostic::Severity::Error, srcFile, 0, 0,
+				QStringLiteral("Master mixer channel (index 0) cannot have outgoing sends"));
+		}
+		for (int dstCh : targets)
+		{
+			if (dstCh == srcCh)
+			{
+				addDiagnostic(res.diagnostics, YamlDiagnostic::Severity::Error, srcFile, 0, 0,
+					QStringLiteral("Mixer channel %1 cannot send to itself").arg(srcCh));
+			}
+			else if (validMixerIndices.count(dstCh) == 0)
+			{
+				addDiagnostic(res.diagnostics, YamlDiagnostic::Severity::Warning, srcFile, 0, 0,
+					QStringLiteral("Mixer channel %1 sends to channel %2 which has no YAML definition")
+						.arg(srcCh).arg(dstCh));
+			}
+		}
+	}
+	// DFS cycle detection across mixer send graph
+	{
+		std::map<int, int> color; // 0=unvisited, 1=visiting, 2=done
+		std::function<bool(int)> hasCycle = [&](int u) -> bool
+		{
+			color[u] = 1;
+			if (const auto it = mixerSendGraph.find(u); it != mixerSendGraph.end())
+			{
+				for (int v : it->second)
+				{
+					if (color[v] == 1) { return true; }
+					if (color[v] == 0 && hasCycle(v)) { return true; }
+				}
+			}
+			color[u] = 2;
+			return false;
+		};
+		for (const auto& [chIdx, _] : mixerSendGraph)
+		{
+			if (color[chIdx] == 0 && hasCycle(chIdx))
+			{
+				addDiagnostic(res.diagnostics, YamlDiagnostic::Severity::Error, mixerIndexToFile[chIdx], 0, 0,
+					QStringLiteral("Cycle detected in mixer sends involving channel %1").arg(chIdx));
+				break;
 			}
 		}
 	}
@@ -1517,12 +1846,15 @@ YamlCompileResult ProjectYamlFormat::compileProject(const QString& projectPath, 
 	{
 		QDomElement tEl = compileTrackDirToDom(res.projectRoot, tDir, sig, dataFile, res.diagnostics);
 		if (tEl.isNull()) { continue; }
+		res.trackSlugs.append(QFileInfo(tDir).fileName());
 
-		// Link check: mixer channel existence
+		// Link check: mixer channel existence (instrument and sample tracks)
 		const QDomElement itEl = tEl.firstChildElement(QStringLiteral("instrumenttrack"));
-		if (!itEl.isNull())
+		const QDomElement stEl = tEl.firstChildElement(QStringLiteral("sampletrack"));
+		const QDomElement routedEl = !itEl.isNull() ? itEl : stEl;
+		if (!routedEl.isNull())
 		{
-			const int mch = itEl.attribute(QStringLiteral("mixch"), QStringLiteral("0")).toInt();
+			const int mch = routedEl.attribute(QStringLiteral("mixch"), QStringLiteral("0")).toInt();
 			if (validMixerIndices.count(mch) == 0)
 			{
 				addDiagnostic(res.diagnostics, YamlDiagnostic::Severity::Warning,
@@ -1531,31 +1863,51 @@ YamlCompileResult ProjectYamlFormat::compileProject(const QString& projectPath, 
 			}
 		}
 
-		// Optional harmonic scale check
-		if (projectScale.has_value())
+		// Optional harmonic scale check (with exact clip file path & offending notes)
+		const bool preferFlats = projectScale.has_value()
+			&& (projectScale->rootName.contains(QLatin1Char('b')) || projectScale->rootName == QStringLiteral("F"));
+		for (QDomElement clip = tEl.firstChildElement(QStringLiteral("midiclip"));
+			!clip.isNull();
+			clip = clip.nextSiblingElement(QStringLiteral("midiclip")))
 		{
-			for (QDomElement clip = tEl.firstChildElement(QStringLiteral("midiclip"));
-				!clip.isNull();
-				clip = clip.nextSiblingElement(QStringLiteral("midiclip")))
+			const QString clipSrcFile = clip.attribute(QStringLiteral("_source_file"),
+				QDir(tDir).filePath(QStringLiteral("clips")));
+			clip.removeAttribute(QStringLiteral("_source_file"));
+
+			if (projectScale.has_value())
 			{
 				int outOfScale = 0;
+				QStringList offending;
 				for (QDomElement n = clip.firstChildElement(QStringLiteral("note"));
 					!n.isNull();
 					n = n.nextSiblingElement(QStringLiteral("note")))
 				{
-					if (!MusicalNotation::isNoteInScale(n.attribute(QStringLiteral("key")).toInt(), *projectScale))
+					const int key = n.attribute(QStringLiteral("key")).toInt();
+					if (!MusicalNotation::isNoteInScale(key, *projectScale))
 					{
 						++outOfScale;
+						if (offending.size() < 8)
+						{
+							const tick_t nPos = n.attribute(QStringLiteral("pos")).toInt();
+							offending.append(QStringLiteral("%1@%2")
+								.arg(MusicalNotation::formatNote(key, preferFlats),
+									MusicalNotation::formatPosition(nPos, sig)));
+						}
 					}
 				}
 				if (outOfScale > 0)
 				{
+					QString detail = offending.join(QStringLiteral(", "));
+					if (outOfScale > offending.size())
+					{
+						detail += QStringLiteral(" (+%1 more)").arg(outOfScale - offending.size());
+					}
 					addDiagnostic(res.diagnostics, YamlDiagnostic::Severity::Warning,
-						QDir(tDir).filePath(QStringLiteral("clips")), 0, 0,
-						QStringLiteral("Clip '%1' contains %2 note(s) outside project key '%3'")
+						clipSrcFile, 0, 0,
+						QStringLiteral("Clip '%1' contains %2 note(s) outside project key '%3': %4")
 							.arg(clip.attribute(QStringLiteral("name")))
 							.arg(outOfScale)
-							.arg(res.keySignature));
+							.arg(res.keySignature, detail));
 				}
 			}
 		}
@@ -2085,7 +2437,7 @@ bool ProjectYamlFormat::importModernLmmsProject(const QString& lmmsFilePath, con
 	}
 	if (!QFileInfo::exists(dir.filePath(QStringLiteral("SKILL.md"))))
 	{
-		writeTextFileAtomic(dir.filePath(QStringLiteral("SKILL.md")), defaultSkillMd());
+		writeTextFileAtomic(dir.filePath(QStringLiteral("SKILL.md")), defaultAgentSkillText());
 	}
 	return true;
 }
@@ -2155,13 +2507,13 @@ bool ProjectYamlFormat::scaffoldProject(const QString& projectDir, const QString
 	track["name"] = "Lead Synth";
 	track["type"] = "instrument";
 	track["instrument"] = "tripleoscillator";
-	track["vol"] = 85;
+	track["vol"] = 65;
 	track["mixer_channel"] = 0;
 	YAML::Node params(YAML::NodeType::Map);
 	params["wavetype0"] = 2;
-	params["vol0"] = 60;
+	params["vol0"] = 50;
 	params["wavetype1"] = 2;
-	params["vol1"] = 40;
+	params["vol1"] = 35;
 	params["coarse1"] = -12;
 	params["vol2"] = 0;
 	track["params"] = params;
@@ -2211,14 +2563,7 @@ bool ProjectYamlFormat::scaffoldProject(const QString& projectDir, const QString
 		return false;
 	}
 
-	// Copy bundled SKILL.md if present in data:/agent/SKILL.md, otherwise write default
-	QString skillContent = defaultSkillMd();
-	QFile bundledSkill(QStringLiteral("data:/agent/SKILL.md"));
-	if (bundledSkill.open(QIODevice::ReadOnly | QIODevice::Text))
-	{
-		skillContent = QString::fromUtf8(bundledSkill.readAll());
-	}
-	return writeTextFileAtomic(dir.filePath(QStringLiteral("SKILL.md")), skillContent, errorOut);
+	return writeTextFileAtomic(dir.filePath(QStringLiteral("SKILL.md")), defaultAgentSkillText(), errorOut);
 }
 
 bool ProjectYamlFormat::savePresetFromTrack(const QString& projectDir, const QString& trackSlug,
@@ -2335,8 +2680,7 @@ ProjectSummary ProjectYamlFormat::inspectProject(const QString& projectPath)
 
 	// Tracks summary
 	tick_t maxTick = 0;
-	const QDir tracksDir(QDir(summary.projectRoot).filePath(QStringLiteral("tracks")));
-	const QStringList trackSlugs = tracksDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+	const QStringList& trackSlugs = compiled.trackSlugs;
 	const QDomElement tc = song.firstChildElement(QStringLiteral("trackcontainer"));
 	int idx = 0;
 	for (QDomElement tr = tc.firstChildElement(QStringLiteral("track"));
@@ -2387,6 +2731,91 @@ ProjectSummary ProjectYamlFormat::inspectProject(const QString& projectPath)
 	}
 
 	return summary;
+}
+
+QString ProjectYamlFormat::defaultAgentSkillText()
+{
+	QFile bundledSkill(QStringLiteral("data:/agent/SKILL.md"));
+	if (bundledSkill.open(QIODevice::ReadOnly | QIODevice::Text))
+	{
+		return QString::fromUtf8(bundledSkill.readAll());
+	}
+	return defaultSkillMd();
+}
+
+bool ProjectYamlFormat::applyGrooveToClipFile(const QString& clipFilePath, double swing, double humanizeTimingMs,
+	int humanizeVel, double bpm, const QString& swingGrid, unsigned int seed, int* notesModifiedOut,
+	QString* errorOut)
+{
+	if (!QFileInfo::exists(clipFilePath))
+	{
+		if (errorOut) { *errorOut = QStringLiteral("Clip file does not exist: ") + clipFilePath; }
+		return false;
+	}
+
+	std::vector<YamlDiagnostic> diags;
+	YAML::Node clip = loadYamlSafe(clipFilePath, diags);
+	if (!clip || !clip.IsMap())
+	{
+		if (errorOut)
+		{
+			*errorOut = diags.empty() ? QStringLiteral("Clip file is not a valid YAML mapping") : diags[0].message;
+		}
+		return false;
+	}
+
+	YAML::Node notes = clip["notes"];
+	if (!notes || !notes.IsSequence())
+	{
+		if (errorOut) { *errorOut = QStringLiteral("Clip file has no 'notes' sequence"); }
+		return false;
+	}
+
+	const TimeSig sig(4, 4);
+	const tick_t gridTicks = MusicalNotation::parseDuration(
+		swingGrid.isEmpty() ? QStringLiteral("1/8") : swingGrid, sig).value_or(24);
+	const double effBpm = bpm > 10.0 ? bpm : 120.0;
+	const double ticksPerMs = (effBpm / 60000.0) * (DefaultTicksPerBar / 4.0);
+	const double maxTimingTicks = std::max(0.0, humanizeTimingMs * ticksPerMs);
+	uint32_t rng = seed ? seed : static_cast<uint32_t>(qHash(clipFilePath) ^ 0xA5A55A5Au);
+
+	int modified = 0;
+	for (std::size_t idx = 0; idx < notes.size(); ++idx)
+	{
+		YAML::Node n = notes[idx];
+		if (!n.IsMap()) { continue; }
+		const auto posOpt = MusicalNotation::parsePosition(nodeToQString(n["at"], QStringLiteral("1:1")), sig);
+		if (!posOpt.has_value()) { continue; }
+
+		tick_t newPos = applySwingToTick(*posOpt, swing, gridTicks);
+		if (maxTimingTicks > 0.0)
+		{
+			newPos = std::max<tick_t>(0,
+				newPos + static_cast<tick_t>(std::llround(grooveRandSigned(rng) * maxTimingTicks)));
+		}
+
+		bool changed = (newPos != *posOpt);
+		if (newPos != *posOpt)
+		{
+			n["at"] = u8str(MusicalNotation::formatPosition(newPos, sig));
+		}
+
+		if (humanizeVel > 0)
+		{
+			const int oldVel = n["vel"] ? n["vel"].as<int>(100) : 100;
+			const int delta = static_cast<int>(std::llround(grooveRandSigned(rng) * humanizeVel));
+			const int newVel = std::clamp(oldVel + delta, 1, 200);
+			if (newVel != oldVel)
+			{
+				n["vel"] = newVel;
+				changed = true;
+			}
+		}
+		if (changed) { ++modified; }
+	}
+
+	if (notesModifiedOut) { *notesModifiedOut = modified; }
+	return writeTextFileAtomic(clipFilePath, emitYaml(clip), errorOut);
 }
 
 } // namespace lmms

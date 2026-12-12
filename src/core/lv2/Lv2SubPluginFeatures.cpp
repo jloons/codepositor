@@ -250,6 +250,7 @@ void Lv2SubPluginFeatures::listSubPluginKeys(const Plugin::Descriptor* desc,
 												KeyList& kl) const
 {
 	Lv2Manager* lv2Mgr = Engine::getLv2Manager();
+	if (!lv2Mgr) { return; }
 	for (const auto& uriInfoPair : *lv2Mgr)
 	{
 		if (uriInfoPair.second.type() == m_type && uriInfoPair.second.isValid())

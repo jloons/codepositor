@@ -850,35 +850,34 @@ float AudioAnalyzer::timbreSimilarity(const AudioAnalysisReport& a, const AudioA
 {
 	if (!a.ok || !b.ok || a.isSilent || b.isSilent) { return 0.0f; }
 
-	// Weighted feature vector: 7 normalized band ratios + 12 normalized MFCCs (skip c0 loudness) + harmonicity + brightness
-	std::vector<float> va;
-	std::vector<float> vb;
+	// Weighted distance across 7 normalized band ratios, MFCCs (c1..c12), harmonicity, and log-centroid
+	double bandSq = 0.0;
 	for (int i = 0; i < 7; ++i)
 	{
-		va.push_back(a.bandEnergyRatio[i] * 3.0f);
-		vb.push_back(b.bandEnergyRatio[i] * 3.0f);
+		const double d = static_cast<double>(a.bandEnergyRatio[i] - b.bandEnergyRatio[i]);
+		bandSq += d * d;
 	}
+	const double bandDist = std::sqrt(bandSq);
+
+	double mfccDot = 0.0;
+	double mfccNa = 0.0;
+	double mfccNb = 0.0;
 	for (int i = 1; i < 13; ++i)
 	{
-		va.push_back(a.mfcc[i] * 0.15f);
-		vb.push_back(b.mfcc[i] * 0.15f);
+		mfccDot += static_cast<double>(a.mfcc[i]) * b.mfcc[i];
+		mfccNa += static_cast<double>(a.mfcc[i]) * a.mfcc[i];
+		mfccNb += static_cast<double>(b.mfcc[i]) * b.mfcc[i];
 	}
-	va.push_back(a.harmonicity * 1.5f);
-	vb.push_back(b.harmonicity * 1.5f);
-	va.push_back(std::log2(std::max(50.0f, a.spectralCentroidHz)) * 0.2f);
-	vb.push_back(std::log2(std::max(50.0f, b.spectralCentroidHz)) * 0.2f);
+	const double mfccCos = (mfccNa > 1e-9 && mfccNb > 1e-9) ? (mfccDot / std::sqrt(mfccNa * mfccNb)) : 0.0;
+	const double mfccDist = std::clamp(0.5 * (1.0 - mfccCos), 0.0, 1.0);
 
-	double dot = 0.0;
-	double na = 0.0;
-	double nb = 0.0;
-	for (std::size_t i = 0; i < va.size(); ++i)
-	{
-		dot += va[i] * vb[i];
-		na += va[i] * va[i];
-		nb += vb[i] * vb[i];
-	}
-	const double cosSim = (na > 1e-9 && nb > 1e-9) ? (dot / std::sqrt(na * nb)) : 0.0;
-	return static_cast<float>(std::clamp(0.5 * (cosSim + 1.0), 0.0, 1.0));
+	const double harmDist = std::fabs(static_cast<double>(a.harmonicity - b.harmonicity));
+	const double centA = std::log2(std::max(50.0, static_cast<double>(a.spectralCentroidHz)));
+	const double centB = std::log2(std::max(50.0, static_cast<double>(b.spectralCentroidHz)));
+	const double centDist = std::fabs(centA - centB) / 4.0;
+
+	const double totalDist = 1.6 * bandDist + 1.2 * mfccDist + 0.6 * harmDist + 0.7 * centDist;
+	return static_cast<float>(std::clamp(std::exp(-totalDist), 0.0, 1.0));
 }
 
 AudioComparisonReport AudioAnalyzer::compareFiles(const QString& candidateFile, const QString& referenceFile,
@@ -898,7 +897,7 @@ AudioComparisonReport AudioAnalyzer::compareFiles(const QString& candidateFile, 
 		return cmp;
 	}
 
-	cmp.similarity = timbreSimilarity(a, b);
+	// All delta fields consistently use (candidate - reference)
 	cmp.loudnessDiffDb = a.rmsDb - b.rmsDb;
 	cmp.eqDiffDb.sub = a.eqBands.sub - b.eqBands.sub;
 	cmp.eqDiffDb.bass = a.eqBands.bass - b.eqBands.bass;
@@ -909,9 +908,25 @@ AudioComparisonReport AudioAnalyzer::compareFiles(const QString& candidateFile, 
 	cmp.eqDiffDb.air = a.eqBands.air - b.eqBands.air;
 
 	cmp.stereoWidthDiff = a.stereoWidth - b.stereoWidth;
-	cmp.tailDecayDiffMs = b.tailDecayMs - a.tailDecayMs; // positive = reference has longer tail
+	cmp.tailDecayDiffMs = a.tailDecayMs - b.tailDecayMs; // positive = candidate has longer tail
 	cmp.crestFactorDiffDb = a.crestFactorDb - b.crestFactorDb;
 	cmp.brightnessDiffHz = a.spectralCentroidHz - b.spectralCentroidHz;
+
+	// Combined perceptual similarity incorporating timbre, EQ balance, stereo width, reverb tail, and dynamics
+	const double eqMae = (std::fabs(cmp.eqDiffDb.sub) + std::fabs(cmp.eqDiffDb.bass)
+		+ std::fabs(cmp.eqDiffDb.lowMid) + std::fabs(cmp.eqDiffDb.mid) + std::fabs(cmp.eqDiffDb.upperMid)
+		+ std::fabs(cmp.eqDiffDb.presence) + std::fabs(cmp.eqDiffDb.air)) / 7.0;
+	const double timbreSim = static_cast<double>(timbreSimilarity(a, b));
+	const double stereoPen = std::fabs(static_cast<double>(cmp.stereoWidthDiff)) * 1.25;
+	const double tailPen = std::min(std::fabs(static_cast<double>(cmp.tailDecayDiffMs)) / 1200.0, 1.5) * 0.55;
+	const double dynPen = std::min(std::fabs(static_cast<double>(cmp.crestFactorDiffDb)) / 15.0, 1.0) * 0.35;
+	const double eqPen = std::min(eqMae / 14.0, 2.0) * 0.65;
+	const double timbrePen = (1.0 - timbreSim) * 0.85;
+	cmp.similarity = (a.isSilent && b.isSilent)
+		? 1.0f
+		: ((a.isSilent != b.isSilent)
+			? 0.0f
+			: static_cast<float>(std::clamp(std::exp(-(timbrePen + eqPen + stereoPen + tailPen + dynPen)), 0.0, 1.0)));
 
 	// Actionable sound-design hints for the AI agent
 	if (cmp.eqDiffDb.sub < -3.0f) { cmp.hints.append(QStringLiteral("Boost sub-bass (20-60 Hz) or lower oscillator octave")); }
@@ -933,11 +948,11 @@ AudioComparisonReport AudioAnalyzer::compareFiles(const QString& candidateFile, 
 	{
 		cmp.hints.append(QStringLiteral("Reference is more mono/centered (narrow stereo width or reduce stereo FX)"));
 	}
-	if (cmp.tailDecayDiffMs > 180.0f)
+	if (cmp.tailDecayDiffMs < -180.0f)
 	{
 		cmp.hints.append(QStringLiteral("Reference has a longer decay tail (add reverb/delay or increase envelope release)"));
 	}
-	else if (cmp.tailDecayDiffMs < -200.0f)
+	else if (cmp.tailDecayDiffMs > 200.0f)
 	{
 		cmp.hints.append(QStringLiteral("Reference is drier/tighter (reduce reverb wet/decay or shorten envelope release)"));
 	}

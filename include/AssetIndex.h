@@ -46,6 +46,8 @@ struct AssetEntry
 	QString name;        // filename or display name
 	QString relativePath;
 	QString absolutePath;
+	QString plugin;      // required plugin name for presets (e.g. "tripleoscillator", "zynaddsubfx")
+	bool available = true;
 	qint64 mtimeSecs = 0;
 	qint64 fileSize = 0;
 
@@ -74,6 +76,7 @@ struct AssetSearchQuery
 	float decayMaxMs = -1.0f;
 	int tonalFilter = -1; // -1 ignore, 1 tonal, 0 noisy
 	int limit = 25;
+	bool includeUnavailable = false;
 };
 
 struct AssetMatchResult

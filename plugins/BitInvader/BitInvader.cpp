@@ -192,14 +192,19 @@ void BitInvader::loadSettings( const QDomElement & _this )
 	int sampleLength = (int)m_sampleLength.value();
 
 	// Load sample shape
-	int size = 0;
-	char * dst = 0;
-	base64::decode( _this.attribute( "sampleShape"), &dst, &size );
-
-	m_graph.setLength(size / sizeof(float));
-	m_graph.setSamples(reinterpret_cast<float*>(dst));
+	if (_this.hasAttribute("sampleShape") && !_this.attribute("sampleShape").isEmpty())
+	{
+		int size = 0;
+		char* dst = nullptr;
+		base64::decode(_this.attribute("sampleShape"), &dst, &size);
+		if (dst && size >= static_cast<int>(sizeof(float)))
+		{
+			m_graph.setLength(size / sizeof(float));
+			m_graph.setSamples(reinterpret_cast<float*>(dst));
+		}
+		delete[] dst;
+	}
 	m_graph.setLength(sampleLength);
-	delete[] dst;
 
 	// Load LED normalize 
 	m_interpolation.loadSettings( _this, "interpolation" );

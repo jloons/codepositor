@@ -71,6 +71,7 @@ struct YamlCompileResult
 	int timeSigNum = 4;
 	int timeSigDen = 4;
 	QString keySignature;
+	QStringList trackSlugs; // exact track directory slugs in compiled order
 
 	bool hasErrors() const;
 };
@@ -193,6 +194,14 @@ public:
 
 	//! Write UI layout state to .codepositor-ui.yaml
 	static bool writeUiStateFile(const QString& projectDir, const QDomDocument& doc, QString* errorOut = nullptr);
+
+	//! Apply swing and humanization directly to a MIDI clip YAML file
+	static bool applyGrooveToClipFile(const QString& clipFilePath, double swing, double humanizeTimingMs,
+		int humanizeVel, double bpm, const QString& swingGrid, unsigned int seed, int* notesModifiedOut = nullptr,
+		QString* errorOut = nullptr);
+
+	//! Return the full bundled/default SKILL.md agent guide text
+	static QString defaultAgentSkillText();
 };
 
 } // namespace lmms

@@ -7,9 +7,9 @@ _codepositor()
 	cur="${COMP_WORDS[COMP_CWORD]}"
 	prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-	local commands="init open import import-midi validate inspect index search-assets \
-		list-instruments list-effects list-samples describe-plugin theory preset synth \
-		render analyze analyze-ref match-assets compare help version"
+	local commands="init open import import-midi validate inspect schema index search-assets \
+		list-instruments list-effects list-samples describe-plugin theory groove preset synth \
+		render mix-report analyze analyze-ref match-assets compare help version"
 
 	if [[ "${COMP_CWORD}" -eq 1 ]]; then
 		# shellcheck disable=SC2207
@@ -40,7 +40,12 @@ _codepositor()
 			;;
 		theory)
 			# shellcheck disable=SC2207
-			COMPREPLY=( $(compgen -W "scale chord" -- "${cur}") )
+			COMPREPLY=( $(compgen -W "scale chord progression" -- "${cur}") )
+			return 0
+			;;
+		schema)
+			# shellcheck disable=SC2207
+			COMPREPLY=( $(compgen -W "project track clip mixer fx preset" -- "${cur}") )
 			return 0
 			;;
 		preset)

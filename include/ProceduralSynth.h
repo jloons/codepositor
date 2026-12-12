@@ -42,6 +42,11 @@ struct ProceduralSynthOptions
 	bool normalize = true;
 	bool bytebeatMode = false; // if true, wraps integer output 0..255 -> -1..+1
 	unsigned int seed = 1337;
+	double lowpassHz = 0.0;   // optional post-process 2-pole low-pass cutoff (> 0 enables)
+	double highpassHz = 0.0;  // optional post-process 2-pole high-pass cutoff (> 0 enables)
+	double fadeInSec = 0.0;   // optional linear/cosine fade-in duration
+	double fadeOutSec = 0.0;  // optional linear/cosine fade-out duration
+	double fadeLoopSec = 0.0; // optional seamless crossfade loop overlap duration
 };
 
 struct ProceduralSynthResult

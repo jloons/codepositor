@@ -44,7 +44,7 @@ jobs:
         run: |
           RAW="${GITHUB_REF_NAME#v}"
           if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
-            RAW="0.1.0-dev"
+            RAW="0.2.0-dev"
           fi
           echo "version=${RAW}" >> "${GITHUB_OUTPUT}"
 
@@ -96,7 +96,7 @@ jobs:
         run: |
           VER="${GITHUB_REF_NAME#v}"
           if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
-            VER="0.1.0-dev"
+            VER="0.2.0-dev"
           fi
           echo "version=${VER}" >> "${GITHUB_OUTPUT}"
           echo "date=$(date -u +%Y-%m-%d)" >> "${GITHUB_OUTPUT}"
@@ -121,7 +121,7 @@ jobs:
             local tmpdir
             tmpdir="$(mktemp -d)"
             tar -C "${tmpdir}" -xJf "${archive}"
-            0install digest --algorithm=sha256new "${tmpdir}/${extract_dir}" | sed 's/^sha256new=//'
+            0install digest --algorithm=sha256new "${tmpdir}/${extract_dir}" | sed -E 's/^sha256new[_=]//'
             rm -rf "${tmpdir}"
           }
 
@@ -131,6 +131,11 @@ jobs:
           SIZE_ARM="$(stat -c%s "${ARCH_ARM}")"
           DIG_X86="$(calc_digest "${ARCH_X86}" "codepositor-${VER}-linux-x86_64")"
           DIG_ARM="$(calc_digest "${ARCH_ARM}" "codepositor-${VER}-linux-arm64")"
+
+          if [[ -z "${DIG_X86}" || -z "${DIG_ARM}" || "${DIG_X86}" == sha256new* || "${DIG_ARM}" == sha256new* ]]; then
+            echo "Error: invalid sha256new digest (x86=${DIG_X86}, arm=${DIG_ARM})" >&2
+            exit 1
+          fi
 
           sed \
             -e "s/{VERSION}/${VER}/g" \
@@ -143,7 +148,9 @@ jobs:
 
           if [[ -n "${GPG_PRIVATE_KEY}" && -n "${GPG_KEY_ID}" ]]; then
             echo "${GPG_PRIVATE_KEY}" | gpg --batch --import
-            gpg --armor --export "${GPG_KEY_ID}" > "site/${GPG_KEY_ID}.gpg"
+            GPG_FPR="$(gpg --batch --with-colons --fingerprint "${GPG_KEY_ID}" | awk -F: '$1 == "fpr" { print $10; exit }')"
+            KEY_FILE="${GPG_FPR:-${GPG_KEY_ID}}"
+            gpg --armor --export "${GPG_KEY_ID}" > "site/${KEY_FILE}.gpg"
             SIG_B64="$(gpg --batch --yes --detach-sign --default-key "${GPG_KEY_ID}" \
               --output - site/codepositor.xml | base64 -w 76)"
             {

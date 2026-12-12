@@ -52,7 +52,9 @@ private:
 	static int cmdImportMidi(const QStringList& args);
 	static int cmdValidate(const QStringList& args);
 	static int cmdInspect(const QStringList& args);
+	static int cmdSchema(const QStringList& args);
 	static int cmdTheory(const QStringList& args);
+	static int cmdGroove(const QStringList& args);
 	static int cmdPreset(const QStringList& args);
 	static int cmdListPlugins(const QString& kind, const QStringList& args);
 	static int cmdListSamples(const QStringList& args);
@@ -61,6 +63,7 @@ private:
 	static int cmdIndex(const QStringList& args);
 	static int cmdSearchAssets(const QStringList& args);
 	static int cmdRender(const QStringList& args);
+	static int cmdMixReport(const QStringList& args);
 	static int cmdAnalyze(const QStringList& args);
 	static int cmdAnalyzeRef(const QStringList& args);
 	static int cmdMatchAssets(const QStringList& args);

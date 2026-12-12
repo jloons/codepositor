@@ -27,6 +27,7 @@
 
 #include "RenderManager.h"
 
+#include "MusicalNotation.h"
 #include "PatternStore.h"
 #include "Song.h"
 
@@ -84,7 +85,20 @@ void RenderManager::renderNextTrack()
 		// for multi-render, prefix each output file with a different number
 		int trackNum = m_tracksToRender.size() + 1;
 
-		render( pathForTrack(renderTrack, trackNum) );
+		const QString outFile = pathForTrack(renderTrack, trackNum);
+		QString stemSlug;
+		if (const auto it = m_trackSlugs.find(renderTrack); it != m_trackSlugs.end())
+		{
+			stemSlug = it->second;
+		}
+		else
+		{
+			stemSlug = QStringLiteral("%1_%2")
+				.arg(trackNum, 2, 10, QLatin1Char('0'))
+				.arg(MusicalNotation::slugify(renderTrack->name(), QStringLiteral("track")));
+		}
+		m_renderedStems.push_back({stemSlug, outFile});
+		render(outFile);
 	}
 }
 
@@ -171,6 +185,12 @@ void RenderManager::restoreMutedState()
 QString RenderManager::pathForTrack(const Track *track, int num)
 {
 	QString extension = ProjectRenderer::getFileExtensionFromFormat( m_format );
+	if (const auto it = m_trackSlugs.find(track); it != m_trackSlugs.end() && !it->second.isEmpty())
+	{
+		QString slug = it->second;
+		slug = slug.remove(QRegularExpression(FILENAME_FILTER));
+		return QDir(m_outputPath).filePath(slug + extension);
+	}
 	QString name = track->name();
 	name = name.remove(QRegularExpression(FILENAME_FILTER));
 	name = QString( "%1_%2%3" ).arg( num ).arg( name ).arg( extension );

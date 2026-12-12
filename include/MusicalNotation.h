@@ -53,6 +53,19 @@ struct ChordSpec
 	QString chordName;
 	std::vector<int> intervals;
 	std::vector<int> midiNotes;
+	QStringList noteNames;
+	std::optional<int> slashBassPitchClass;
+};
+
+struct VoiceLedChord
+{
+	QString symbol;
+	QString rootName;
+	QString quality;
+	std::vector<int> midiNotes;
+	QStringList noteNames;
+	int bassMidi = -1;
+	QString bassNote;
 };
 
 struct ImportedMidiNote
@@ -114,8 +127,12 @@ public:
 	//! Check whether a MIDI key belongs to a scale
 	static bool isNoteInScale(int midiKey, const ScaleSpec& spec);
 
-	//! Parse a chord symbol (e.g., "Cmaj7", "F#m", "Dm9", "G7/B") and compute notes
+	//! Parse a chord symbol (e.g., "Cmaj7", "F#m", "Dm9", "A7b9", "A7alt", "G7/B") and compute notes
 	static std::optional<ChordSpec> parseChord(const QString& expr, int octave = 4, int inversion = 0);
+
+	//! Compute a chord progression with optional smooth voice-leading within [minMidi, maxMidi]
+	static std::vector<VoiceLedChord> voiceLeadProgression(const QStringList& chordSymbols,
+		int minMidi = 48, int maxMidi = 67, bool voiceLead = true, QString* errorOut = nullptr);
 
 	//! List known scale names (from LMMS ChordTable + common aliases)
 	static QStringList availableScaleNames();

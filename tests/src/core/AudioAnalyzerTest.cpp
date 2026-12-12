@@ -127,6 +127,45 @@ private slots:
 		QVERIFY(!matches.empty());
 		QCOMPARE(matches[0].asset.name, QStringLiteral("sub_kick.wav"));
 		QCOMPARE(matches[0].asset.scope, QStringLiteral("project"));
+		QCOMPARE(matches[0].asset.relativePath, QStringLiteral("samples/sub_kick.wav"));
+	}
+
+	void missingFileSafeAndSynthFiltersAndCompare()
+	{
+		using namespace lmms;
+
+		// Non-existent file must fail gracefully without Engine::init()
+		const AudioAnalysisReport bad = AudioAnalyzer::analyzeFile(QStringLiteral("/tmp/nonexistent_audio_xyz.wav"));
+		QVERIFY(!bad.ok);
+
+		QTemporaryDir tmp;
+		QVERIFY(tmp.isValid());
+		const QString pinkWav = tmp.filePath("pink_lp_loop.wav");
+		ProceduralSynthOptions po;
+		po.expression = QStringLiteral("lp(pink(), 1000) * 0.5");
+		po.rightExpression = QStringLiteral("lp(pink(), 1000) * 0.5");
+		po.durationSec = 0.5;
+		po.highpassHz = 60.0;
+		po.fadeLoopSec = 0.05;
+		const ProceduralSynthResult pr = ProceduralSynth::renderToWav(po, pinkWav);
+		QVERIFY2(pr.ok, qPrintable(pr.error));
+		QCOMPARE(pr.framesRendered, 22050);
+
+		const AudioComparisonReport selfCmp = AudioAnalyzer::compareFiles(pinkWav, pinkWav);
+		QVERIFY(selfCmp.ok);
+		QVERIFY(selfCmp.similarity > 0.99f);
+
+		const QString dryWav = tmp.filePath("dry_sine.wav");
+		ProceduralSynthOptions dOpt;
+		dOpt.expression = QStringLiteral("sin(tau*220*t)*env(0.01,0.08)");
+		dOpt.durationSec = 0.5;
+		dOpt.normalize = false;
+		QVERIFY(ProceduralSynth::renderToWav(dOpt, dryWav).ok);
+
+		const AudioComparisonReport diffCmp = AudioAnalyzer::compareFiles(dryWav, pinkWav);
+		QVERIFY(diffCmp.ok);
+		QVERIFY(diffCmp.similarity < 0.8f);
+		QVERIFY(diffCmp.tailDecayDiffMs < 0.0f); // candidate (short sine) - reference (sustained pink) < 0
 	}
 };
 

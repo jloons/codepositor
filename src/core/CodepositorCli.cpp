@@ -28,7 +28,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <set>
+#include <vector>
 
 #include <QCoreApplication>
 #include <QDir>
@@ -39,6 +41,7 @@
 #include <QTemporaryDir>
 #include <QTextStream>
 
+#include <sndfile.h>
 #include <yaml-cpp/yaml.h>
 
 #include "AssetIndex.h"
@@ -47,6 +50,8 @@
 #include "ComboBoxModel.h"
 #include "ConfigManager.h"
 #include "Effect.h"
+#include "EffectChain.h"
+#include "EffectControls.h"
 #include "Engine.h"
 #include "Instrument.h"
 #include "InstrumentTrack.h"
@@ -70,6 +75,25 @@ namespace lmms
 namespace
 {
 
+bool g_cliVerbose = false;
+
+void cliQtMessageHandler(QtMsgType type, const QMessageLogContext& /*ctx*/, const QString& msg)
+{
+	if (type == QtFatalMsg)
+	{
+		const QByteArray b = msg.toUtf8();
+		std::fprintf(stderr, "Fatal: %s\n", b.constData());
+		std::fflush(stderr);
+		std::abort();
+	}
+	if (type == QtCriticalMsg || g_cliVerbose)
+	{
+		const QByteArray b = msg.toUtf8();
+		std::fprintf(stderr, "%s\n", b.constData());
+		std::fflush(stderr);
+	}
+}
+
 std::string toStd(const QString& s)
 {
 	const QByteArray b = s.toUtf8();
@@ -78,7 +102,8 @@ std::string toStd(const QString& s)
 
 double round2(double v)
 {
-	return std::round(v * 100.0) / 100.0;
+	const double r = std::round(v * 100.0) / 100.0;
+	return (r == 0.0) ? 0.0 : r; // avoid -0.0
 }
 
 OutputFormat extractFormat(QStringList& args)
@@ -136,10 +161,114 @@ bool takeFlag(QStringList& args, const QString& longOpt, const QString& shortOpt
 	return false;
 }
 
+bool wantHelp(QStringList& args)
+{
+	return takeFlag(args, QStringLiteral("--help"), QStringLiteral("-h"));
+}
+
 void writeOut(const YAML::Node& node, OutputFormat fmt)
 {
 	QTextStream out(stdout);
 	out << ProjectYamlFormat::serializeOutput(node, fmt);
+}
+
+QString formatParamValue(const QString& val, bool fullBlobs)
+{
+	constexpr int MaxInlineChars = 128;
+	if (!fullBlobs && val.size() > MaxInlineChars)
+	{
+		return QStringLiteral("<base64 blob, %1 chars; pass --full to expand>").arg(val.size());
+	}
+	return val;
+}
+
+QStringList knownEnumForParam(const QString& pluginName, const QString& paramKey)
+{
+	const QString p = pluginName.toLower();
+	const QString k = paramKey.toLower();
+	if (p == QStringLiteral("tripleoscillator"))
+	{
+		if (k == QStringLiteral("wavetype0") || k == QStringLiteral("wavetype1") || k == QStringLiteral("wavetype2"))
+		{
+			return {QStringLiteral("0=sine"), QStringLiteral("1=triangle"), QStringLiteral("2=saw"),
+				QStringLiteral("3=square"), QStringLiteral("4=moogsaw"), QStringLiteral("5=exp"),
+				QStringLiteral("6=noise"), QStringLiteral("7=user")};
+		}
+		if (k == QStringLiteral("modalgo1") || k == QStringLiteral("modalgo2") || k == QStringLiteral("modalgo3"))
+		{
+			return {QStringLiteral("0=PM"), QStringLiteral("1=AM"), QStringLiteral("2=MIX"),
+				QStringLiteral("3=SYNC"), QStringLiteral("4=FM")};
+		}
+	}
+	if (p == QStringLiteral("audiofileprocessor") && k == QStringLiteral("interp"))
+	{
+		return {QStringLiteral("0=none"), QStringLiteral("1=linear"), QStringLiteral("2=sinc_best")};
+	}
+	if (p == QStringLiteral("compressor") && k == QStringLiteral("stereoLink"))
+	{
+		return {QStringLiteral("0=unlinked"), QStringLiteral("1=maximum"), QStringLiteral("2=average"),
+			QStringLiteral("3=minimum"), QStringLiteral("4=blend")};
+	}
+	if (k == QStringLiteral("ftype"))
+	{
+		return {QStringLiteral("0=LowPass"), QStringLiteral("1=HiPass"), QStringLiteral("2=BandPassCSG"),
+			QStringLiteral("3=BandPassCZPG"), QStringLiteral("4=Notch"), QStringLiteral("5=AllPass"),
+			QStringLiteral("6=Moog"), QStringLiteral("7=2xLowPass")};
+	}
+	return {};
+}
+
+//! Probe a SerializingObject's AutomatableModel children to discover exact XML/YAML attribute key names
+std::map<const AutomatableModel*, QString> probeModelParamKeys(
+	SerializingObject* obj, const QList<AutomatableModel*>& models)
+{
+	std::map<const AutomatableModel*, QString> result;
+	if (!obj || models.isEmpty()) { return result; }
+
+	auto captureAttrs = [&]() -> std::map<QString, QString>
+	{
+		QDomDocument doc(QStringLiteral("probe"));
+		QDomElement root = doc.createElement(QStringLiteral("root"));
+		doc.appendChild(root);
+		const QDomElement saved = obj->saveState(doc, root);
+		std::map<QString, QString> m;
+		const auto attrs = saved.attributes();
+		for (int i = 0; i < attrs.count(); ++i)
+		{
+			const QString k = attrs.item(i).nodeName();
+			m[k] = saved.attribute(k);
+		}
+		return m;
+	};
+
+	const auto baseline = captureAttrs();
+	for (AutomatableModel* m : models)
+	{
+		if (!m) { continue; }
+		const float orig = m->value<float>();
+		const float minV = m->minValue<float>();
+		const float maxV = m->maxValue<float>();
+		const float stepV = std::max(m->step<float>(), 1e-4f);
+		float probe = orig;
+		if (std::fabs(maxV - orig) >= stepV * 0.5f) { probe = maxV; }
+		else if (std::fabs(minV - orig) >= stepV * 0.5f) { probe = minV; }
+		else { continue; }
+
+		m->setValue(probe);
+		const auto after = captureAttrs();
+		m->setValue(orig);
+
+		for (const auto& [k, v] : after)
+		{
+			const auto it = baseline.find(k);
+			if (it == baseline.end() || it->second != v)
+			{
+				result[m] = k;
+				break;
+			}
+		}
+	}
+	return result;
 }
 
 YAML::Node diagnosticsToYaml(const std::vector<YamlDiagnostic>& diagnostics)
@@ -222,6 +351,8 @@ YAML::Node assetEntryToYaml(const AssetEntry& e)
 	n["category"] = toStd(e.category);
 	n["name"] = toStd(e.name);
 	n["path"] = toStd(e.relativePath);
+	if (!e.plugin.isEmpty()) { n["plugin"] = toStd(e.plugin); }
+	if (!e.available) { n["available"] = false; }
 	if (e.hasAcoustics)
 	{
 		n["duration_sec"] = round2(e.durationSec);
@@ -241,94 +372,487 @@ YAML::Node assetEntryToYaml(const AssetEntry& e)
 	return n;
 }
 
-bool renderProjectSync(const QString& inputPath, const QString& outputPath,
-	ProjectRenderer::ExportFileFormat format, const OutputSettings& settings,
-	bool stemsMode, const QString& barsSpec, const QString& tracksFilter, QString* errorOut)
+int parsePrerollBars(const QString& spec)
 {
+	QString s = spec.trimmed().toLower();
+	if (s.isEmpty()) { return 0; }
+	if (s.endsWith(QLatin1Char('b'))) { s.chop(1); }
+	bool ok = false;
+	const int bars = s.toInt(&ok);
+	return (ok && bars > 0) ? bars : 0;
+}
+
+bool trimLeadingSecondsWav(const QString& wavPath, double trimSec)
+{
+	if (trimSec <= 0.0) { return true; }
+	SF_INFO inInfo{};
+	SNDFILE* inSf = sf_open(wavPath.toUtf8().constData(), SFM_READ, &inInfo);
+	if (!inSf) { return false; }
+
+	const sf_count_t skipFrames = static_cast<sf_count_t>(std::llround(trimSec * inInfo.samplerate));
+	if (skipFrames <= 0 || skipFrames >= inInfo.frames)
+	{
+		sf_close(inSf);
+		return true;
+	}
+
+	const sf_count_t keepFrames = inInfo.frames - skipFrames;
+	std::vector<float> buf(static_cast<std::size_t>(keepFrames) * static_cast<std::size_t>(inInfo.channels));
+	sf_seek(inSf, skipFrames, SEEK_SET);
+	const sf_count_t got = sf_readf_float(inSf, buf.data(), keepFrames);
+	sf_close(inSf);
+
+	SF_INFO outInfo = inInfo;
+	outInfo.frames = 0;
+	SNDFILE* outSf = sf_open(wavPath.toUtf8().constData(), SFM_WRITE, &outInfo);
+	if (!outSf) { return false; }
+	sf_writef_float(outSf, buf.data(), got);
+	sf_close(outSf);
+	return true;
+}
+
+struct RenderSyncOptions
+{
+	QString inputPath;
+	QString outputPath;
+	QString stemsOutputDir; // optional: also export per-track stems in the same Engine session
+	ProjectRenderer::ExportFileFormat format = ProjectRenderer::ExportFileFormat::Wave;
+	OutputSettings settings{44100, 192, OutputSettings::BitDepth::Depth16Bit, OutputSettings::StereoMode::JointStereo};
+	bool stemsMode = false;
+	QString barsSpec;
+	QString prerollSpec;
+	QString tracksFilter;
+};
+
+struct RenderSyncResult
+{
+	bool ok = false;
+	QString error;
+	QStringList warnings;
+	std::vector<std::pair<QString, QString>> renderedStems; // (slug, filePath)
+};
+
+RenderSyncResult renderProjectSync(const RenderSyncOptions& ro)
+{
+	RenderSyncResult res;
 	Engine::init(true);
 	Song* song = Engine::getSong();
 
 	QTemporaryDir tmpDir;
-	QString loadPath = inputPath;
-	if (ProjectYamlFormat::isProjectPath(inputPath))
+	QString loadPath = ro.inputPath;
+	QStringList yamlTrackSlugs;
+
+	if (ProjectYamlFormat::isProjectPath(ro.inputPath))
 	{
-		std::vector<YamlDiagnostic> diags;
-		const auto df = ProjectYamlFormat::loadAsDataFile(inputPath, &diags, false);
-		if (!df)
+		const YamlCompileResult compiled = ProjectYamlFormat::compileProject(ro.inputPath, false);
+		for (const auto& d : compiled.diagnostics)
 		{
-			if (errorOut)
+			if (d.severity == YamlDiagnostic::Severity::Warning)
 			{
-				*errorOut = diags.empty() ? QStringLiteral("Failed to compile YAML project")
-					: QStringLiteral("%1:%2: %3").arg(diags[0].file).arg(diags[0].line).arg(diags[0].message);
+				res.warnings.append(QStringLiteral("%1: %2").arg(d.file, d.message));
 			}
-			Engine::destroy();
-			return false;
 		}
-		loadPath = tmpDir.filePath(QStringLiteral("compiled.mmp"));
-		if (!df->writeFile(loadPath))
+		if (!compiled.ok)
 		{
-			if (errorOut) { *errorOut = QStringLiteral("Failed to stage compiled project XML"); }
+			const auto errIt = std::find_if(compiled.diagnostics.begin(), compiled.diagnostics.end(),
+				[](const YamlDiagnostic& d) { return d.severity == YamlDiagnostic::Severity::Error; });
+			res.error = (errIt == compiled.diagnostics.end())
+				? QStringLiteral("Failed to compile YAML project")
+				: QStringLiteral("%1:%2: %3").arg(errIt->file).arg(errIt->line).arg(errIt->message);
 			Engine::destroy();
-			return false;
+			return res;
+		}
+		yamlTrackSlugs = compiled.trackSlugs;
+		DataFile df(compiled.compiledXml);
+		loadPath = tmpDir.filePath(QStringLiteral("compiled.mmp"));
+		if (!df.writeFile(loadPath))
+		{
+			res.error = QStringLiteral("Failed to stage compiled project XML");
+			Engine::destroy();
+			return res;
 		}
 	}
 
 	song->loadProject(loadPath);
+	if (song->hasErrors())
+	{
+		const QString summary = song->errorSummary().trimmed();
+		for (const QString& line : summary.split(QLatin1Char('\n'), Qt::SkipEmptyParts))
+		{
+			res.warnings.append(line.trimmed());
+		}
+	}
+
+	// Build authoritative Track* -> slug mapping
+	std::map<const Track*, QString> trackSlugMap;
+	QStringList availableSlugs;
+	const auto& tracks = song->tracks();
+	for (std::size_t i = 0; i < tracks.size(); ++i)
+	{
+		Track* tr = tracks[i];
+		const QString slug = (static_cast<int>(i) < yamlTrackSlugs.size())
+			? yamlTrackSlugs[static_cast<int>(i)]
+			: QStringLiteral("%1_%2")
+				.arg(static_cast<int>(i + 1), 2, 10, QLatin1Char('0'))
+				.arg(MusicalNotation::slugify(tr->name(), QStringLiteral("track")));
+		trackSlugMap[tr] = slug;
+		if (tr->type() != Track::Type::Automation)
+		{
+			availableSlugs.append(slug);
+		}
+	}
 
 	// Optional track filter (--tracks slug1,slug2)
-	if (!tracksFilter.isEmpty())
+	if (!ro.tracksFilter.isEmpty())
 	{
 		std::set<QString> keep;
-		for (const QString& part : tracksFilter.split(QLatin1Char(','), Qt::SkipEmptyParts))
+		for (const QString& part : ro.tracksFilter.split(QLatin1Char(','), Qt::SkipEmptyParts))
 		{
 			keep.insert(part.trimmed().toLower());
 		}
-		const auto& tracks = song->tracks();
+		int matchCount = 0;
 		for (std::size_t i = 0; i < tracks.size(); ++i)
 		{
 			Track* tr = tracks[i];
 			if (tr->type() == Track::Type::Automation) { continue; }
-			const QString slug = QStringLiteral("%1_%2")
-				.arg(static_cast<int>(i + 1), 2, 10, QLatin1Char('0'))
-				.arg(MusicalNotation::slugify(tr->name()));
-			const QString plainSlug = MusicalNotation::slugify(tr->name());
-			const bool matched = keep.count(slug) > 0 || keep.count(plainSlug) > 0
-				|| keep.count(tr->name().toLower()) > 0;
-			if (!matched) { tr->setMuted(true); }
+			const QString folderSlug = trackSlugMap[tr].toLower();
+			const QString plainSlug = MusicalNotation::slugify(tr->name()).toLower();
+			const QString nameLow = tr->name().toLower();
+			const bool matched = keep.count(folderSlug) > 0 || keep.count(plainSlug) > 0 || keep.count(nameLow) > 0;
+			if (matched) { ++matchCount; }
+			else { tr->setMuted(true); }
+		}
+		if (matchCount == 0)
+		{
+			res.error = QStringLiteral("No tracks matched --tracks '%1'. Available slugs: %2")
+				.arg(ro.tracksFilter, availableSlugs.join(QStringLiteral(", ")));
+			Engine::destroy();
+			return res;
 		}
 	}
 
-	// Optional partial bar range (--bars START-END, 1-based inclusive)
-	if (!barsSpec.isEmpty())
+	// Optional partial bar range (--bars START-END, 1-based inclusive) with optional --preroll
+	double trimPrerollSec = 0.0;
+	if (!ro.barsSpec.isEmpty())
 	{
-		const QStringList parts = barsSpec.split(QLatin1Char('-'));
+		const QStringList parts = ro.barsSpec.split(QLatin1Char('-'));
 		const int startBar = std::max(1, parts[0].toInt());
 		const int endBar = parts.size() > 1 ? std::max(startBar, parts[1].toInt()) : startBar;
+		const int reqPreroll = parsePrerollBars(ro.prerollSpec);
+		const int actualPreroll = std::min(startBar - 1, reqPreroll);
+		const int renderStartBar = startBar - actualPreroll;
+
 		auto& tl = song->getTimeline(Song::PlayMode::Song);
-		tl.setLoopPoints(TimePos(startBar - 1, 0), TimePos(endBar, 0));
+		tl.setLoopPoints(TimePos(renderStartBar - 1, 0), TimePos(endBar, 0));
 		song->setRenderBetweenMarkers(true);
+
+		if (actualPreroll > 0)
+		{
+			const double bpm = std::max<double>(1.0, song->getTempo());
+			const auto& ts = song->getTimeSigModel();
+			const double beatsPerBar = static_cast<double>(ts.getNumerator()) * (4.0 / std::max(1, ts.getDenominator()));
+			trimPrerollSec = static_cast<double>(actualPreroll) * beatsPerBar * (60.0 / bpm);
+		}
 	}
 
-	if (stemsMode)
+	if (ro.stemsMode)
 	{
-		QDir().mkpath(outputPath);
+		QDir().mkpath(ro.outputPath);
 	}
 	else
 	{
-		QDir().mkpath(QFileInfo(outputPath).absolutePath());
+		QDir().mkpath(QFileInfo(ro.outputPath).absolutePath());
 	}
 
 	QEventLoop loop;
-	auto rm = std::make_unique<RenderManager>(settings, format, outputPath);
+	auto rm = std::make_unique<RenderManager>(ro.settings, ro.format, ro.outputPath);
+	rm->setTrackSlugs(trackSlugMap);
 	QObject::connect(rm.get(), &RenderManager::finished, &loop, &QEventLoop::quit);
 
-	if (stemsMode) { rm->renderTracks(); }
+	if (ro.stemsMode) { rm->renderTracks(); }
 	else { rm->renderProject(); }
 
 	loop.exec();
+	res.renderedStems = rm->renderedStems();
 	rm.reset();
+
+	if (!ro.stemsMode && !ro.stemsOutputDir.isEmpty())
+	{
+		QDir().mkpath(ro.stemsOutputDir);
+		QEventLoop stemLoop;
+		auto srm = std::make_unique<RenderManager>(ro.settings, ro.format, ro.stemsOutputDir);
+		srm->setTrackSlugs(trackSlugMap);
+		QObject::connect(srm.get(), &RenderManager::finished, &stemLoop, &QEventLoop::quit);
+		srm->renderTracks();
+		stemLoop.exec();
+		res.renderedStems = srm->renderedStems();
+		srm.reset();
+	}
+
 	Engine::destroy();
-	return true;
+
+	// Trim preroll from output WAV file(s) if requested
+	if (trimPrerollSec > 0.0)
+	{
+		if (ro.format == ProjectRenderer::ExportFileFormat::Wave)
+		{
+			if (!ro.stemsMode)
+			{
+				trimLeadingSecondsWav(ro.outputPath, trimPrerollSec);
+			}
+			for (const auto& [slug, path] : res.renderedStems)
+			{
+				trimLeadingSecondsWav(path, trimPrerollSec);
+			}
+		}
+		else
+		{
+			res.warnings.append(QStringLiteral("--preroll trimming is only applied to WAV output; non-WAV output includes preroll bars"));
+		}
+	}
+
+	res.ok = true;
+	return res;
+}
+
+QString findCaseInsensitiveMatch(const QString& key, const std::set<QString>& validKeys)
+{
+	const QString low = key.toLower();
+	for (const QString& candidate : validKeys)
+	{
+		if (candidate.toLower() == low) { return candidate; }
+	}
+	return QString();
+}
+
+void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagnostic>& diagnostics)
+{
+	// Upgrade missing mixer_channel warnings to errors in strict mode
+	for (auto& d : diagnostics)
+	{
+		if (d.severity == YamlDiagnostic::Severity::Warning
+			&& (d.message.contains(QStringLiteral("mixer channel")) || d.message.contains(QStringLiteral("sends to channel"))))
+		{
+			d.severity = YamlDiagnostic::Severity::Error;
+		}
+	}
+
+	Engine::init(true);
+	PluginFactory::setupSearchPaths();
+
+	std::map<QString, std::set<QString>> instValidKeys;
+	std::map<QString, std::pair<QString, std::set<QString>>> effValidInfo; // name -> (controls_tag, valid attrs)
+
+	auto getInstrumentKeys = [&](const QString& instName) -> std::optional<std::set<QString>>
+	{
+		const QString low = instName.trimmed().toLower();
+		if (const auto it = instValidKeys.find(low); it != instValidKeys.end()) { return it->second; }
+
+		const auto info = getPluginFactory()->pluginInfo(low.toUtf8().constData());
+		if (info.isNull() || !info.descriptor || info.descriptor->type != Plugin::Type::Instrument)
+		{
+			return std::nullopt;
+		}
+
+		std::set<QString> keys;
+		if (auto* track = dynamic_cast<InstrumentTrack*>(Track::create(Track::Type::Instrument, Engine::getSong())))
+		{
+			if (Instrument* inst = track->loadInstrument(low))
+			{
+				QDomDocument doc(QStringLiteral("strict"));
+				QDomElement root = doc.createElement(QStringLiteral("root"));
+				doc.appendChild(root);
+				const QDomElement saved = inst->saveState(doc, root);
+				const auto attrs = saved.attributes();
+				for (int i = 0; i < attrs.count(); ++i)
+				{
+					keys.insert(attrs.item(i).nodeName());
+				}
+			}
+		}
+		instValidKeys[low] = keys;
+		return keys;
+	};
+
+	auto getEffectInfo = [&](const QString& effName) -> std::optional<std::pair<QString, std::set<QString>>>
+	{
+		const QString low = effName.trimmed().toLower();
+		if (const auto it = effValidInfo.find(low); it != effValidInfo.end()) { return it->second; }
+
+		const auto info = getPluginFactory()->pluginInfo(low.toUtf8().constData());
+		if (info.isNull() || !info.descriptor || info.descriptor->type != Plugin::Type::Effect)
+		{
+			return std::nullopt;
+		}
+
+		EffectChain chain(nullptr);
+		Effect* eff = Effect::instantiate(low, &chain, nullptr);
+		if (!eff || !eff->isOkay())
+		{
+			delete eff;
+			return std::nullopt;
+		}
+		QString ctrlTag;
+		std::set<QString> keys;
+		if (EffectControls* ctrls = eff->controls())
+		{
+			ctrlTag = ctrls->nodeName();
+			QDomDocument doc(QStringLiteral("strict"));
+			QDomElement root = doc.createElement(QStringLiteral("root"));
+			doc.appendChild(root);
+			const QDomElement saved = ctrls->saveState(doc, root);
+			const auto attrs = saved.attributes();
+			for (int i = 0; i < attrs.count(); ++i)
+			{
+				keys.insert(attrs.item(i).nodeName());
+			}
+		}
+		delete eff;
+		effValidInfo[low] = {ctrlTag, keys};
+		return effValidInfo[low];
+	};
+
+	auto validateFxChainNode = [&](const YAML::Node& fxNode, const QString& filePath)
+	{
+		if (!fxNode || !fxNode.IsMap() || !fxNode["effects"] || !fxNode["effects"].IsSequence()) { return; }
+		for (const auto& eNode : fxNode["effects"])
+		{
+			if (!eNode.IsMap() || !eNode["name"]) { continue; }
+			const QString effName = QString::fromStdString(eNode["name"].as<std::string>(""));
+			const auto effInfo = getEffectInfo(effName);
+			if (!effInfo.has_value())
+			{
+				const auto mark = eNode["name"].Mark();
+				diagnostics.push_back(YamlDiagnostic{YamlDiagnostic::Severity::Error, filePath,
+					mark.line >= 0 ? mark.line + 1 : 0, mark.column >= 0 ? mark.column + 1 : 0,
+					QStringLiteral("Effect plugin '%1' is not installed in this build").arg(effName)});
+				continue;
+			}
+			const auto& [expectedTag, validAttrs] = *effInfo;
+			if (const YAML::Node controls = eNode["controls"]; controls && controls.IsSequence())
+			{
+				for (const auto& cNode : controls)
+				{
+					if (!cNode.IsMap() || !cNode["tag"]) { continue; }
+					const QString tag = QString::fromStdString(cNode["tag"].as<std::string>(""));
+					if (!expectedTag.isEmpty() && tag != expectedTag)
+					{
+						const auto mark = cNode["tag"].Mark();
+						diagnostics.push_back(YamlDiagnostic{YamlDiagnostic::Severity::Error, filePath,
+							mark.line >= 0 ? mark.line + 1 : 0, mark.column >= 0 ? mark.column + 1 : 0,
+							QStringLiteral("Invalid controls tag '%1' for effect '%2' (expected '%3')")
+								.arg(tag, effName, expectedTag)});
+					}
+					if (const YAML::Node attrs = cNode["attrs"]; attrs && attrs.IsMap() && !validAttrs.empty())
+					{
+						for (const auto& kv : attrs)
+						{
+							const QString k = QString::fromStdString(kv.first.as<std::string>(""));
+							if (validAttrs.count(k) == 0)
+							{
+								const QString hint = findCaseInsensitiveMatch(k, validAttrs);
+								const auto mark = kv.first.Mark();
+								QString msg = QStringLiteral("Unknown control attribute '%1' for effect '%2'")
+									.arg(k, effName);
+								if (!hint.isEmpty()) { msg += QStringLiteral(" (did you mean '%1'?)").arg(hint); }
+								diagnostics.push_back(YamlDiagnostic{YamlDiagnostic::Severity::Error, filePath,
+									mark.line >= 0 ? mark.line + 1 : 0, mark.column >= 0 ? mark.column + 1 : 0, msg});
+							}
+						}
+					}
+				}
+			}
+		}
+	};
+
+	// Validate all tracks
+	const QDir tracksDir(QDir(projectRoot).filePath(QStringLiteral("tracks")));
+	if (tracksDir.exists())
+	{
+		for (const QString& sub : tracksDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name))
+		{
+			const QString trackFile = tracksDir.filePath(sub + QStringLiteral("/track.yaml"));
+			if (!QFileInfo::exists(trackFile)) { continue; }
+			try
+			{
+				const YAML::Node node = YAML::LoadFile(toStd(trackFile));
+				if (!node || !node.IsMap()) { continue; }
+				const QString typeStr = node["type"] ? QString::fromStdString(node["type"].as<std::string>("instrument")).toLower()
+					: QStringLiteral("instrument");
+				if (typeStr == QStringLiteral("instrument"))
+				{
+					QString instName;
+					if (node["instrument"])
+					{
+						instName = QString::fromStdString(node["instrument"].as<std::string>(""));
+					}
+					else if (node["preset"])
+					{
+						const QString pRef = QString::fromStdString(node["preset"].as<std::string>(""));
+						const QString pPath = QFileInfo(pRef).isAbsolute() ? pRef : QDir(projectRoot).filePath(pRef);
+						if (QFileInfo::exists(pPath))
+						{
+							const YAML::Node pNode = YAML::LoadFile(toStd(pPath));
+							if (pNode && pNode["instrument"])
+							{
+								instName = QString::fromStdString(pNode["instrument"].as<std::string>(""));
+							}
+						}
+					}
+					if (instName.isEmpty()) { instName = QStringLiteral("tripleoscillator"); }
+
+					const auto validKeys = getInstrumentKeys(instName);
+					if (!validKeys.has_value())
+					{
+						const auto mark = node["instrument"] ? node["instrument"].Mark() : node.Mark();
+						diagnostics.push_back(YamlDiagnostic{YamlDiagnostic::Severity::Error, trackFile,
+							mark.line >= 0 ? mark.line + 1 : 0, mark.column >= 0 ? mark.column + 1 : 0,
+							QStringLiteral("Instrument plugin '%1' is not installed in this build").arg(instName)});
+					}
+					else if (const YAML::Node params = node["params"]; params && params.IsMap() && !validKeys->empty())
+					{
+						for (const auto& kv : params)
+						{
+							const QString k = QString::fromStdString(kv.first.as<std::string>(""));
+							if (validKeys->count(k) == 0)
+							{
+								const QString hint = findCaseInsensitiveMatch(k, *validKeys);
+								const auto mark = kv.first.Mark();
+								QString msg = QStringLiteral("Unknown parameter '%1' for instrument '%2'")
+									.arg(k, instName);
+								if (!hint.isEmpty()) { msg += QStringLiteral(" (did you mean '%1'?)").arg(hint); }
+								diagnostics.push_back(YamlDiagnostic{YamlDiagnostic::Severity::Error, trackFile,
+									mark.line >= 0 ? mark.line + 1 : 0, mark.column >= 0 ? mark.column + 1 : 0, msg});
+							}
+						}
+					}
+				}
+				if (node["fx_chain"]) { validateFxChainNode(node["fx_chain"], trackFile); }
+			}
+			catch (...) {}
+		}
+	}
+
+	// Validate mixer channels' fx_chain
+	const QDir mixerDir(QDir(projectRoot).filePath(QStringLiteral("mixer")));
+	if (mixerDir.exists())
+	{
+		for (const QString& mf : mixerDir.entryList({QStringLiteral("*.yaml"), QStringLiteral("*.yml")}, QDir::Files, QDir::Name))
+		{
+			const QString mFile = mixerDir.filePath(mf);
+			try
+			{
+				const YAML::Node node = YAML::LoadFile(toStd(mFile));
+				if (node && node.IsMap() && node["fx_chain"])
+				{
+					validateFxChainNode(node["fx_chain"], mFile);
+				}
+			}
+			catch (...) {}
+		}
+	}
+
+	Engine::destroy();
 }
 
 } // namespace
@@ -363,20 +887,23 @@ void CodepositorCli::printHelp()
 		"  open [dir]                           Launch codepositor-studio on a project\n"
 		"  import <file.mmp|mmpz> <dir>         Import a modern LMMS (1.2+) project to YAML\n"
 		"  import-midi <file.mid> --track <id>  Import a MIDI file into a YAML track clip\n"
-		"  validate [dir] [--file <path>]       Validate YAML project or single file\n"
-		"  inspect [dir]                        Print compact project overview\n\n"
+		"  validate [dir] [--file P] [--strict] Validate YAML project, params, samples & routing\n"
+		"  inspect [dir]                        Print compact project overview\n"
+		"  schema [topic]                       Print YAML reference (project|track|clip|mixer|fx|preset)\n\n"
 		"Assets, Theory & Sound Design:\n"
 		"  index [--rebuild]                    Build/refresh user and project asset indexes\n"
 		"  search-assets [filters...]           Search 3-tier asset index (project/user/factory)\n"
 		"  list-instruments                     List installed instrument plugins\n"
 		"  list-effects                         List installed audio effect plugins\n"
 		"  list-samples [--query <text>]        List available audio samples\n"
-		"  describe-plugin <name>               Inspect plugin parameters, types, and ranges\n"
-		"  theory <scale|chord> <expr>          Compute exact scale or chord notes\n"
+		"  describe-plugin <name> [options...]  Inspect instrument/effect params, controls & YAML snippet\n"
+		"  theory <scale|chord|progression> ... Compute scales, jazz chords & voice-led progressions\n"
+		"  groove <clip.yaml> [options...]      Apply swing & humanization to a MIDI clip YAML\n"
 		"  preset <save|install> ...            Manage reusable .preset.yaml assets\n"
-		"  synth <expr> -o <out.wav>            Render math/floatbeat expression to WAV\n\n"
+		"  synth <expr> -o <out.wav> [...]      Render math/floatbeat/filtered expression to WAV\n\n"
 		"Build & Audio Verification:\n"
-		"  render [dir] -o <out> [options...]   Export full audio, --stems, or --bars slice\n"
+		"  render [dir] -o <out> [options...]   Export mix, --stems, --bars, --preroll, --tracks\n"
+		"  mix-report [dir] [--bars A-B]        Render & analyze master + every track stem in one call\n"
 		"  analyze <audio|dir> [options...]     Analyze loudness, EQ bands, stereo & dynamics\n"
 		"  analyze-ref <audio> [options...]     Extract BPM, rhythm, melody/chords & FX profile\n"
 		"  match-assets <audio> [options...]    Find closest presets/samples by timbre\n"
@@ -384,6 +911,7 @@ void CodepositorCli::printHelp()
 		"Global Options:\n"
 		"  --format <yaml|json>                 Output format (default: yaml)\n"
 		"  --json                               Shorthand for --format json\n"
+		"  --verbose                            Print internal LMMS/Qt/LV2/PERFLOG logs to stderr\n"
 		"  -h, --help                           Show this help message and exit\n"
 		"  -v, --version                        Show version information and exit\n",
 		LMMS_VERSION,
@@ -402,12 +930,22 @@ int CodepositorCli::run(int argc, char** argv)
 	QCoreApplication::setApplicationName(QStringLiteral("codepositor"));
 	QCoreApplication::setApplicationVersion(QStringLiteral(LMMS_VERSION));
 
-	const QString cmd = QString::fromLocal8Bit(argv[1]);
-	QStringList args;
-	for (int i = 2; i < argc; ++i)
+	QStringList rawTokens;
+	for (int i = 1; i < argc; ++i)
 	{
-		args.append(QString::fromLocal8Bit(argv[i]));
+		rawTokens.append(QString::fromLocal8Bit(argv[i]));
 	}
+	g_cliVerbose = takeFlag(rawTokens, QStringLiteral("--verbose"));
+	qInstallMessageHandler(cliQtMessageHandler);
+
+	if (rawTokens.isEmpty())
+	{
+		printHelp();
+		return EXIT_SUCCESS;
+	}
+
+	const QString cmd = rawTokens.first();
+	QStringList args = rawTokens.mid(1);
 
 	if (cmd == QStringLiteral("-h") || cmd == QStringLiteral("--help") || cmd == QStringLiteral("help"))
 	{
@@ -426,7 +964,9 @@ int CodepositorCli::run(int argc, char** argv)
 	if (cmd == QStringLiteral("import-midi")) { return cmdImportMidi(args); }
 	if (cmd == QStringLiteral("validate")) { return cmdValidate(args); }
 	if (cmd == QStringLiteral("inspect")) { return cmdInspect(args); }
+	if (cmd == QStringLiteral("schema")) { return cmdSchema(args); }
 	if (cmd == QStringLiteral("theory")) { return cmdTheory(args); }
+	if (cmd == QStringLiteral("groove")) { return cmdGroove(args); }
 	if (cmd == QStringLiteral("preset")) { return cmdPreset(args); }
 	if (cmd == QStringLiteral("list-instruments")) { return cmdListPlugins(QStringLiteral("instrument"), args); }
 	if (cmd == QStringLiteral("list-effects")) { return cmdListPlugins(QStringLiteral("effect"), args); }
@@ -436,6 +976,7 @@ int CodepositorCli::run(int argc, char** argv)
 	if (cmd == QStringLiteral("index")) { return cmdIndex(args); }
 	if (cmd == QStringLiteral("search-assets")) { return cmdSearchAssets(args); }
 	if (cmd == QStringLiteral("render")) { return cmdRender(args); }
+	if (cmd == QStringLiteral("mix-report")) { return cmdMixReport(args); }
 	if (cmd == QStringLiteral("analyze")) { return cmdAnalyze(args); }
 	if (cmd == QStringLiteral("analyze-ref")) { return cmdAnalyzeRef(args); }
 	if (cmd == QStringLiteral("match-assets")) { return cmdMatchAssets(args); }
@@ -446,8 +987,17 @@ int CodepositorCli::run(int argc, char** argv)
 	return EXIT_FAILURE;
 }
 
-int CodepositorCli::cmdOpen(const QStringList& args)
+int CodepositorCli::cmdOpen(const QStringList& rawArgs)
 {
+	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor open [project-dir|project.yaml]\n"
+			<< "Launch codepositor-studio GUI on the specified project.\n";
+		return EXIT_SUCCESS;
+	}
+
 	const QString siblingBinary = QCoreApplication::applicationDirPath() + QStringLiteral("/codepositor-studio");
 	const QString program = QFileInfo::exists(siblingBinary) ? siblingBinary : QStringLiteral("codepositor-studio");
 
@@ -463,6 +1013,13 @@ int CodepositorCli::cmdOpen(const QStringList& args)
 int CodepositorCli::cmdInit(const QStringList& rawArgs)
 {
 	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor init <dir> [--name <project-name>] [--template <name>]\n";
+		return EXIT_SUCCESS;
+	}
+
 	const OutputFormat fmt = extractFormat(args);
 	const QString name = takeOptionValue(args, QStringLiteral("--name"), QStringLiteral("-n"));
 	const QString tmpl = takeOptionValue(args, QStringLiteral("--template"), QStringLiteral("-t"));
@@ -494,8 +1051,14 @@ int CodepositorCli::cmdInit(const QStringList& rawArgs)
 int CodepositorCli::cmdImport(const QStringList& rawArgs)
 {
 	QStringList args = rawArgs;
-	const OutputFormat fmt = extractFormat(args);
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor import <project.mmp|mmpz> <target-dir>\n";
+		return EXIT_SUCCESS;
+	}
 
+	const OutputFormat fmt = extractFormat(args);
 	if (args.size() < 2)
 	{
 		QTextStream err(stderr);
@@ -524,6 +1087,13 @@ int CodepositorCli::cmdImport(const QStringList& rawArgs)
 int CodepositorCli::cmdImportMidi(const QStringList& rawArgs)
 {
 	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor import-midi <file.mid> --track <track-slug> [--project <dir>] [--clip <name>] [--midi-track <n>]\n";
+		return EXIT_SUCCESS;
+	}
+
 	const OutputFormat fmt = extractFormat(args);
 	const QString trackSlug = takeOptionValue(args, QStringLiteral("--track"), QStringLiteral("-t"));
 	const QString projectPath = takeOptionValue(args, QStringLiteral("--project"), QStringLiteral("-p"));
@@ -573,16 +1143,35 @@ int CodepositorCli::cmdImportMidi(const QStringList& rawArgs)
 int CodepositorCli::cmdValidate(const QStringList& rawArgs)
 {
 	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor validate [dir] [--file <path>] [--strict]\n"
+			<< "  --file <path>   Validate a single YAML file within the project\n"
+			<< "  --strict        Verify installed plugins, plugin parameter keys, effect control tags & mixer routing\n";
+		return EXIT_SUCCESS;
+	}
+
 	const OutputFormat fmt = extractFormat(args);
 	const QString singleFile = takeOptionValue(args, QStringLiteral("--file"), QStringLiteral("-f"));
+	const bool strict = takeFlag(args, QStringLiteral("--strict"));
 	const QString projectDir = args.isEmpty() ? QDir::currentPath() : args.first();
 
-	const YamlCompileResult res = singleFile.isEmpty()
+	ConfigManager::inst()->loadConfigFile();
+
+	YamlCompileResult res = singleFile.isEmpty()
 		? ProjectYamlFormat::compileProject(projectDir, false)
 		: ProjectYamlFormat::compileFile(projectDir, singleFile);
 
+	if (strict && singleFile.isEmpty())
+	{
+		runStrictPluginValidation(res.projectRoot, res.diagnostics);
+		res.ok = !res.hasErrors();
+	}
+
 	YAML::Node out(YAML::NodeType::Map);
 	out["ok"] = res.ok;
+	if (strict) { out["strict"] = true; }
 	out["project_root"] = toStd(res.projectRoot);
 	if (!singleFile.isEmpty()) { out["file"] = toStd(singleFile); }
 	if (!res.diagnostics.empty())
@@ -596,6 +1185,13 @@ int CodepositorCli::cmdValidate(const QStringList& rawArgs)
 int CodepositorCli::cmdInspect(const QStringList& rawArgs)
 {
 	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor inspect [project-dir]\n";
+		return EXIT_SUCCESS;
+	}
+
 	const OutputFormat fmt = extractFormat(args);
 	const QString projectDir = args.isEmpty() ? QDir::currentPath() : args.first();
 
@@ -670,19 +1266,216 @@ int CodepositorCli::cmdInspect(const QStringList& rawArgs)
 	return summary.ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
+int CodepositorCli::cmdSchema(const QStringList& rawArgs)
+{
+	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor schema [project|track|clip|mixer|fx|preset]\n"
+			<< "Print a concise YAML schema reference for Codepositor project files.\n";
+		return EXIT_SUCCESS;
+	}
+
+	const QString topic = args.isEmpty() ? QStringLiteral("all") : args.first().trimmed().toLower();
+	QTextStream out(stdout);
+
+	const bool all = (topic == QStringLiteral("all"));
+	bool matched = all;
+
+	if (all || topic == QStringLiteral("project"))
+	{
+		matched = true;
+		out << "# === project.yaml ===\n"
+			<< "format_version: 1\n"
+			<< "name: \"My Track\"\n"
+			<< "bpm: 120                  # 1..999\n"
+			<< "time_signature: \"4/4\"     # e.g. 4/4, 3/4, 6/8\n"
+			<< "key: \"C major\"            # optional; enables scale warnings in validate\n"
+			<< "master_volume: 100        # 0..200\n"
+			<< "master_pitch: 0           # optional semitones (-12..+12)\n"
+			<< "tracks:\n"
+			<< "  - 01_keys               # ordered folder slugs under tracks/\n"
+			<< "  - 02_drums\n\n";
+	}
+
+	if (all || topic == QStringLiteral("track"))
+	{
+		matched = true;
+		out << "# === tracks/<slug>/track.yaml ===\n"
+			<< "name: \"Warm Keys\"\n"
+			<< "type: instrument          # instrument | sample | automation | pattern\n"
+			<< "instrument: tripleoscillator # or use `preset: presets/my_patch.preset.yaml`\n"
+			<< "vol: 70                   # 0..200\n"
+			<< "pan: 0                    # -100..+100\n"
+			<< "pitch: 0                  # cents (-100..+100)\n"
+			<< "pitch_range: 1            # semitones for pitch-bend\n"
+			<< "base_note: A3             # default A3; set C4 for audiofileprocessor drums!\n"
+			<< "use_master_pitch: true    # set false on drums/percussion\n"
+			<< "mixer_channel: 1          # index from mixer/*.yaml (0 = Master)\n"
+			<< "muted: false\n"
+			<< "solo: false\n"
+			<< "params:                   # exact keys from `codepositor describe-plugin <name>`\n"
+			<< "  wavetype0: 2            # 0=sine 1=tri 2=saw 3=sq 4=moogsaw 5=exp 6=noise 7=user\n"
+			<< "  vol0: 55\n"
+			<< "eldata:                   # built-in filter & envelopes\n"
+			<< "  attrs:\n"
+			<< "    fwet: 1               # 1 = filter enabled, 0 = bypassed\n"
+			<< "    ftype: 0              # 0=LowPass 1=HiPass 2=BandPassCSG 3=BandPassCZPG 4=Notch 5=AllPass 6=Moog 7=2xLowPass\n"
+			<< "    fcut: 2400            # cutoff Hz (1..14000)\n"
+			<< "    fres: 0.7             # resonance Q (0.01..10)\n"
+			<< "  children:\n"
+			<< "    - tag: elvol          # also: elcut, elres\n"
+			<< "      attrs: {amt: 1, att: 0.01, hold: 0, dec: 0.4, sust: 0.6, rel: 0.35}\n"
+			<< "fx_chain:                 # see `codepositor schema fx`\n"
+			<< "  enabled: true\n"
+			<< "  effects: []\n\n";
+	}
+
+	if (all || topic == QStringLiteral("clip"))
+	{
+		matched = true;
+		out << "# === tracks/<slug>/clips/<clip>.yaml (MIDI) ===\n"
+			<< "name: \"Main Progression\"\n"
+			<< "kind: midi                # midi | automation | sample | pattern\n"
+			<< "position: \"1:1\"           # 1-based bar:beat, bar:beat:16th, 4b, 1/8, or 96t\n"
+			<< "length: \"4b\"              # bars (4b), fractions (1/4, 1/8., 1/8t), or ticks (48t)\n"
+			<< "swing: 0.60               # optional declarative swing (0.50=straight .. 0.75=hard)\n"
+			<< "swing_grid: \"1/8\"         # optional swing subdivision (1/8 or 1/16)\n"
+			<< "humanize_timing_ms: 6     # optional deterministic timing jitter (+/- ms)\n"
+			<< "humanize_vel: 8           # optional deterministic velocity jitter (+/- vel)\n"
+			<< "humanize_seed: 42         # optional PRNG seed\n"
+			<< "notes:\n"
+			<< "  - {at: \"1:1\", note: C4, len: \"1/2\", vel: 95, pan: -10}\n"
+			<< "  - at: \"1:3\"\n"
+			<< "    note: G3\n"
+			<< "    len: \"1/2\"\n"
+			<< "    vel: 100\n"
+			<< "    detune:               # optional per-note pitch-bend curve (offset from note start)\n"
+			<< "      - {at: \"0\", semitones: 0}\n"
+			<< "      - {at: \"1/4\", semitones: -2.0}\n\n"
+			<< "# === Automation Clip ===\n"
+			<< "name: \"Filter Sweep\"\n"
+			<< "kind: automation\n"
+			<< "position: \"1:1\"\n"
+			<< "length: \"4b\"\n"
+			<< "progression: linear       # discrete | linear | cubic\n"
+			<< "targets: [\"tracks/01_keys/instrumenttrack\"]\n"
+			<< "points:\n"
+			<< "  - {at: \"1:1\", value: 400}\n"
+			<< "  - {at: \"5:1\", value: 4200}\n\n";
+	}
+
+	if (all || topic == QStringLiteral("mixer"))
+	{
+		matched = true;
+		out << "# === mixer/01_keys.yaml ===\n"
+			<< "index: 1                  # 0 = Master; 1..64 = aux/bus channels\n"
+			<< "name: \"Keys Bus\"\n"
+			<< "volume: 0.9               # linear gain (0.0 .. 2.0)\n"
+			<< "muted: false\n"
+			<< "soloed: false\n"
+			<< "fx_chain:                 # optional bus effects\n"
+			<< "  enabled: true\n"
+			<< "  effects:\n"
+			<< "    - name: compressor\n"
+			<< "      on: true\n"
+			<< "      wet: 1.0\n"
+			<< "      controls:\n"
+			<< "        - tag: CompressorControls\n"
+			<< "          attrs: {threshold: -14, ratio: 2.5, attack: 15, release: 120}\n"
+			<< "sends:                    # route output to Master (0) and/or aux buses (no cycles!)\n"
+			<< "  - {channel: 0, amount: 1.0}\n"
+			<< "  - {channel: 4, amount: 0.35}\n\n";
+	}
+
+	if (all || topic == QStringLiteral("fx"))
+	{
+		matched = true;
+		out << "# === fx_chain & Native Effect Control Tags ===\n"
+			<< "# Run `codepositor describe-plugin <effect> --yaml-snippet` for exact params!\n"
+			<< "fx_chain:\n"
+			<< "  enabled: true\n"
+			<< "  effects:\n"
+			<< "    - name: reverbsc             # tag: ReverbSCControls (size, color, input_gain, output_gain)\n"
+			<< "      on: true\n"
+			<< "      wet: 0.30                  # -1.0 .. +1.0 (0 = 50/50 dry/wet, 1.0 = 100% wet)\n"
+			<< "      controls:\n"
+			<< "        - tag: ReverbSCControls\n"
+			<< "          attrs: {size: 0.80, color: 6500, input_gain: 0, output_gain: 0}\n"
+			<< "    - name: delay                # tag: Delay (DelayTimeSamples, LfoTime, LfoAmount, Feedback, OutGain)\n"
+			<< "      on: true\n"
+			<< "      wet: 0.25\n"
+			<< "      controls:\n"
+			<< "        - tag: Delay\n"
+			<< "          attrs: {DelayTimeSamples: 0.375, Feedback: 0.35}\n"
+			<< "    - name: compressor           # tag: CompressorControls (threshold, ratio, attack, release, knee, outGain)\n"
+			<< "      on: true\n"
+			<< "      wet: 1.0\n"
+			<< "      controls:\n"
+			<< "        - tag: CompressorControls\n"
+			<< "          attrs: {threshold: -16, ratio: 3.0, attack: 10, release: 100}\n"
+			<< "    - name: stereoenhancer       # tag: stereoenhancercontrols (width: 0..180)\n"
+			<< "      on: true\n"
+			<< "      wet: 0.6\n"
+			<< "      controls:\n"
+			<< "        - tag: stereoenhancercontrols\n"
+			<< "          attrs: {width: 55}\n"
+			<< "# Other tags: eq -> Eq | waveshaper -> waveshapercontrols | bassbooster -> bassboostercontrols | amplifier -> AmplifierControls\n\n";
+	}
+
+	if (all || topic == QStringLiteral("preset"))
+	{
+		matched = true;
+		out << "# === presets/<name>.preset.yaml ===\n"
+			<< "name: \"Warm Rhodes EP\"\n"
+			<< "instrument: xpressive\n"
+			<< "vol: 72\n"
+			<< "params:\n"
+			<< "  O1: \"sinew(t*f + 0.3*sinew(2*t*f)) * exp(-2.2*t)\"\n"
+			<< "  O2: \"sinew(t*f*1.003 + 0.3*sinew(2*t*f)) * exp(-2.2*t)\"\n"
+			<< "fx_chain:\n"
+			<< "  enabled: true\n"
+			<< "  effects: []\n";
+	}
+
+	if (!matched)
+	{
+		QTextStream err(stderr);
+		err << "Error: unknown schema topic '" << topic
+			<< "' (expected: project, track, clip, mixer, fx, preset).\n";
+		return EXIT_FAILURE;
+	}
+	return EXIT_SUCCESS;
+}
+
 int CodepositorCli::cmdTheory(const QStringList& rawArgs)
 {
 	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage:\n"
+			<< "  codepositor theory scale \"<root> <scale>\" [--octave 3-5]\n"
+			<< "  codepositor theory chord \"<symbol>\" [--octave 4] [--inversion 0]\n"
+			<< "  codepositor theory progression \"<chords>\" [--voice-lead] [--range C3-G4]\n";
+		return EXIT_SUCCESS;
+	}
+
 	const OutputFormat fmt = extractFormat(args);
 	const QString octaveOpt = takeOptionValue(args, QStringLiteral("--octave"), QStringLiteral("-o"));
 	const QString inversionOpt = takeOptionValue(args, QStringLiteral("--inversion"), QStringLiteral("-i"));
+	const QString rangeOpt = takeOptionValue(args, QStringLiteral("--range"), QStringLiteral("-r"));
+	const bool voiceLeadFlag = takeFlag(args, QStringLiteral("--voice-lead"));
+	const bool noVoiceLead = takeFlag(args, QStringLiteral("--no-voice-lead"));
 
 	if (args.size() < 2)
 	{
 		QTextStream err(stderr);
 		err << "Usage:\n"
 			<< "  codepositor theory scale \"<root> <scale>\" [--octave 3-5]\n"
-			<< "  codepositor theory chord \"<symbol>\" [--octave 4] [--inversion 0]\n";
+			<< "  codepositor theory chord \"<symbol>\" [--octave 4] [--inversion 0]\n"
+			<< "  codepositor theory progression \"<chords>\" [--voice-lead] [--range C3-G4]\n";
 		return EXIT_FAILURE;
 	}
 
@@ -708,7 +1501,7 @@ int CodepositorCli::cmdTheory(const QStringList& rawArgs)
 		}
 
 		const auto notes = MusicalNotation::scaleNotes(*spec, minOct, maxOct);
-		const bool preferFlats = spec->rootName.contains(QLatin1Char('b'));
+		const bool preferFlats = spec->rootName.contains(QLatin1Char('b')) || spec->rootName == QStringLiteral("F");
 
 		YAML::Node out(YAML::NodeType::Map);
 		out["scale"] = toStd(spec->rootName + QLatin1Char(' ') + spec->scaleName);
@@ -736,7 +1529,6 @@ int CodepositorCli::cmdTheory(const QStringList& rawArgs)
 			err << "Error: unrecognized chord '" << expr << "'.\n";
 			return EXIT_FAILURE;
 		}
-		const bool preferFlats = spec->rootName.contains(QLatin1Char('b'));
 
 		YAML::Node out(YAML::NodeType::Map);
 		out["chord"] = toStd(expr);
@@ -749,20 +1541,149 @@ int CodepositorCli::cmdTheory(const QStringList& rawArgs)
 
 		YAML::Node notesNode(YAML::NodeType::Sequence);
 		notesNode.SetStyle(YAML::EmitterStyle::Flow);
-		for (int k : spec->midiNotes) { notesNode.push_back(toStd(MusicalNotation::formatNote(k, preferFlats))); }
+		if (!spec->noteNames.isEmpty())
+		{
+			for (const QString& nm : spec->noteNames) { notesNode.push_back(toStd(nm)); }
+		}
+		else
+		{
+			const bool preferFlats = spec->rootName.contains(QLatin1Char('b'));
+			for (int k : spec->midiNotes) { notesNode.push_back(toStd(MusicalNotation::formatNote(k, preferFlats))); }
+		}
 		out["notes"] = notesNode;
 		writeOut(out, fmt);
 		return EXIT_SUCCESS;
 	}
 
+	if (sub == QStringLiteral("progression"))
+	{
+		int minMidi = 48; // C3
+		int maxMidi = 67; // G4
+		if (!rangeOpt.isEmpty())
+		{
+			const QStringList rParts = rangeOpt.split(QLatin1Char('-'));
+			if (rParts.size() == 2)
+			{
+				const auto lo = MusicalNotation::parseNote(rParts[0]);
+				const auto hi = MusicalNotation::parseNote(rParts[1]);
+				if (!lo.has_value() || !hi.has_value() || *hi <= *lo)
+				{
+					QTextStream err(stderr);
+					err << "Error: invalid --range '" << rangeOpt << "' (expected e.g. C3-G4).\n";
+					return EXIT_FAILURE;
+				}
+				minMidi = *lo;
+				maxMidi = *hi;
+			}
+		}
+
+		QString normalized = expr;
+		normalized.replace(QLatin1Char(','), QLatin1Char(' '));
+		normalized.replace(QLatin1Char('|'), QLatin1Char(' '));
+		const QStringList symbols = normalized.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+		const bool doVoiceLead = !noVoiceLead || voiceLeadFlag;
+
+		QString errMsg;
+		const auto prog = MusicalNotation::voiceLeadProgression(symbols, minMidi, maxMidi, doVoiceLead, &errMsg);
+		if (!errMsg.isEmpty() || prog.empty())
+		{
+			QTextStream err(stderr);
+			err << "Error: " << (errMsg.isEmpty() ? QStringLiteral("Empty progression") : errMsg) << "\n";
+			return EXIT_FAILURE;
+		}
+
+		YAML::Node out(YAML::NodeType::Map);
+		out["voice_lead"] = doVoiceLead;
+		out["range"] = toStd(MusicalNotation::formatNote(minMidi) + QLatin1Char('-') + MusicalNotation::formatNote(maxMidi));
+		YAML::Node seq(YAML::NodeType::Sequence);
+		for (const auto& c : prog)
+		{
+			YAML::Node cn(YAML::NodeType::Map);
+			cn["symbol"] = toStd(c.symbol);
+			cn["bass"] = toStd(c.bassNote);
+			YAML::Node notesNode(YAML::NodeType::Sequence);
+			notesNode.SetStyle(YAML::EmitterStyle::Flow);
+			for (const QString& nm : c.noteNames) { notesNode.push_back(toStd(nm)); }
+			cn["notes"] = notesNode;
+			seq.push_back(cn);
+		}
+		out["chords"] = seq;
+		writeOut(out, fmt);
+		return EXIT_SUCCESS;
+	}
+
 	QTextStream err(stderr);
-	err << "Error: unknown theory subcommand '" << sub << "' (expected 'scale' or 'chord').\n";
+	err << "Error: unknown theory subcommand '" << sub << "' (expected 'scale', 'chord', or 'progression').\n";
 	return EXIT_FAILURE;
+}
+
+int CodepositorCli::cmdGroove(const QStringList& rawArgs)
+{
+	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor groove <clip.yaml> [--swing 0.62] [--grid 1/8] "
+			<< "[--humanize-timing 8] [--humanize-vel 6] [--bpm 120] [--seed 42]\n"
+			<< "Apply swing and deterministic timing/velocity humanization directly to a MIDI clip YAML file.\n";
+		return EXIT_SUCCESS;
+	}
+
+	const OutputFormat fmt = extractFormat(args);
+	const QString swingStr = takeOptionValue(args, QStringLiteral("--swing"));
+	const QString gridStr = takeOptionValue(args, QStringLiteral("--grid"));
+	const QString timingStr = takeOptionValue(args, QStringLiteral("--humanize-timing"));
+	const QString velStr = takeOptionValue(args, QStringLiteral("--humanize-vel"));
+	const QString bpmStr = takeOptionValue(args, QStringLiteral("--bpm"));
+	const QString seedStr = takeOptionValue(args, QStringLiteral("--seed"));
+
+	if (args.isEmpty())
+	{
+		QTextStream err(stderr);
+		err << "Usage: codepositor groove <clip.yaml> [--swing 0.62] [--grid 1/8] "
+			<< "[--humanize-timing 8] [--humanize-vel 6] [--bpm 120] [--seed 42]\n";
+		return EXIT_FAILURE;
+	}
+
+	const double swing = swingStr.isEmpty() ? 0.5 : swingStr.toDouble();
+	const double timingMs = timingStr.isEmpty() ? 0.0 : timingStr.toDouble();
+	const int velJitter = velStr.isEmpty() ? 0 : velStr.toInt();
+	const double bpm = bpmStr.isEmpty() ? 120.0 : bpmStr.toDouble();
+	const unsigned int seed = seedStr.isEmpty() ? 42u : seedStr.toUInt();
+
+	int modified = 0;
+	QString errMsg;
+	if (!ProjectYamlFormat::applyGrooveToClipFile(
+		args.first(), swing, timingMs, velJitter, bpm, gridStr, seed, &modified, &errMsg))
+	{
+		QTextStream err(stderr);
+		err << "Error: " << errMsg << "\n";
+		return EXIT_FAILURE;
+	}
+
+	YAML::Node out(YAML::NodeType::Map);
+	out["status"] = "ok";
+	out["clip_file"] = toStd(args.first());
+	out["swing"] = round2(swing);
+	out["humanize_timing_ms"] = round2(timingMs);
+	out["humanize_vel"] = velJitter;
+	out["notes_modified"] = modified;
+	writeOut(out, fmt);
+	return EXIT_SUCCESS;
 }
 
 int CodepositorCli::cmdPreset(const QStringList& rawArgs)
 {
 	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage:\n"
+			<< "  codepositor preset save <track-slug> <preset-name> [--project <dir>] [--global]\n"
+			<< "  codepositor preset install <file.preset.yaml>\n";
+		return EXIT_SUCCESS;
+	}
+
 	const OutputFormat fmt = extractFormat(args);
 	const bool installGlobal = takeFlag(args, QStringLiteral("--global"), QStringLiteral("-g"));
 	const QString projectDir = takeOptionValue(args, QStringLiteral("--project"), QStringLiteral("-p"));
@@ -833,6 +1754,13 @@ int CodepositorCli::cmdPreset(const QStringList& rawArgs)
 int CodepositorCli::cmdListPlugins(const QString& kind, const QStringList& rawArgs)
 {
 	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor list-" << kind << "s [--json]\n";
+		return EXIT_SUCCESS;
+	}
+
 	const OutputFormat fmt = extractFormat(args);
 	ConfigManager::inst()->loadConfigFile();
 	PluginFactory::setupSearchPaths();
@@ -840,12 +1768,21 @@ int CodepositorCli::cmdListPlugins(const QString& kind, const QStringList& rawAr
 	const Plugin::Type ptype = (kind == QStringLiteral("effect")) ? Plugin::Type::Effect : Plugin::Type::Instrument;
 	const auto descriptors = getPluginFactory()->descriptors(ptype);
 
+	std::vector<const Plugin::Descriptor*> sorted;
+	for (const Plugin::Descriptor* desc : descriptors)
+	{
+		if (desc && desc->name) { sorted.push_back(desc); }
+	}
+	std::sort(sorted.begin(), sorted.end(), [](const Plugin::Descriptor* a, const Plugin::Descriptor* b)
+	{
+		return QString::fromUtf8(a->name) < QString::fromUtf8(b->name);
+	});
+
 	YAML::Node out(YAML::NodeType::Map);
 	out["kind"] = toStd(kind);
 	YAML::Node list(YAML::NodeType::Sequence);
-	for (const Plugin::Descriptor* desc : descriptors)
+	for (const Plugin::Descriptor* desc : sorted)
 	{
-		if (!desc || !desc->name) { continue; }
 		YAML::Node item(YAML::NodeType::Map);
 		item["name"] = desc->name;
 		if (desc->displayName) { item["display_name"] = desc->displayName; }
@@ -861,6 +1798,13 @@ int CodepositorCli::cmdListPlugins(const QString& kind, const QStringList& rawAr
 int CodepositorCli::cmdListSamples(const QStringList& rawArgs)
 {
 	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor list-samples [--query <text>] [--category <cat>] [--limit 50] [--project <dir>]\n";
+		return EXIT_SUCCESS;
+	}
+
 	const OutputFormat fmt = extractFormat(args);
 	ConfigManager::inst()->loadConfigFile();
 
@@ -885,12 +1829,23 @@ int CodepositorCli::cmdListSamples(const QStringList& rawArgs)
 int CodepositorCli::cmdDescribePlugin(const QStringList& rawArgs)
 {
 	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor describe-plugin <plugin-name> [--full] [--yaml-snippet]\n"
+			<< "  --full          Expand large base64/binary default parameters\n"
+			<< "  --yaml-snippet  Print a ready-to-paste YAML block for track.yaml or fx_chain\n";
+		return EXIT_SUCCESS;
+	}
+
 	const OutputFormat fmt = extractFormat(args);
+	const bool fullBlobs = takeFlag(args, QStringLiteral("--full"));
+	const bool yamlSnippet = takeFlag(args, QStringLiteral("--yaml-snippet"));
 
 	if (args.isEmpty())
 	{
 		QTextStream err(stderr);
-		err << "Usage: codepositor describe-plugin <plugin-name>\n";
+		err << "Usage: codepositor describe-plugin <plugin-name> [--full] [--yaml-snippet]\n";
 		return EXIT_FAILURE;
 	}
 
@@ -913,56 +1868,156 @@ int CodepositorCli::cmdDescribePlugin(const QStringList& rawArgs)
 	if (info.descriptor->description) { out["description"] = info.descriptor->description; }
 	out["type"] = (info.descriptor->type == Plugin::Type::Effect ? "effect" : "instrument");
 
+	auto populateControlsAndDefaults = [&](SerializingObject* serialObj, QObject* modelRoot,
+		QString& outControlsTag, std::map<QString, QString>& outDefaultMap)
+	{
+		QDomDocument doc(QStringLiteral("inspect"));
+		QDomElement root = doc.createElement(QStringLiteral("root"));
+		doc.appendChild(root);
+		const QDomElement saved = serialObj->saveState(doc, root);
+		outControlsTag = saved.tagName();
+
+		const auto attrs = saved.attributes();
+		YAML::Node defaults(YAML::NodeType::Map);
+		QStringList attrKeys;
+		for (int i = 0; i < attrs.count(); ++i) { attrKeys.append(attrs.item(i).nodeName()); }
+		attrKeys.sort();
+		for (const QString& k : attrKeys)
+		{
+			const QString rawVal = saved.attribute(k);
+			outDefaultMap[k] = rawVal;
+			defaults[toStd(k)] = toStd(formatParamValue(rawVal, fullBlobs));
+		}
+		if (defaults.size() > 0) { out["default_params"] = defaults; }
+
+		const QList<AutomatableModel*> childModels = modelRoot->findChildren<AutomatableModel*>();
+		const auto keyMap = probeModelParamKeys(serialObj, childModels);
+
+		YAML::Node models(YAML::NodeType::Sequence);
+		for (AutomatableModel* m : childModels)
+		{
+			if (!m) { continue; }
+			const auto keyIt = keyMap.find(m);
+			const QString paramKey = (keyIt != keyMap.end()) ? keyIt->second : QString();
+			if (m->displayName().isEmpty() && paramKey.isEmpty()) { continue; }
+
+			YAML::Node mn(YAML::NodeType::Map);
+			if (!paramKey.isEmpty()) { mn["param"] = toStd(paramKey); }
+			if (!m->displayName().isEmpty()) { mn["label"] = toStd(m->displayName()); }
+			mn["min"] = m->minValue<float>();
+			mn["max"] = m->maxValue<float>();
+			mn["step"] = m->step<float>();
+			mn["default"] = m->initValue<float>();
+
+			if (auto* cb = dynamic_cast<ComboBoxModel*>(m))
+			{
+				YAML::Node opts(YAML::NodeType::Sequence);
+				opts.SetStyle(YAML::EmitterStyle::Flow);
+				for (int idx = 0; idx < cb->size(); ++idx)
+				{
+					opts.push_back(toStd(QStringLiteral("%1=%2").arg(idx).arg(cb->itemText(idx))));
+				}
+				mn["enum"] = opts;
+			}
+			else if (!paramKey.isEmpty())
+			{
+				const QStringList knownEnum = knownEnumForParam(pluginName, paramKey);
+				if (!knownEnum.isEmpty())
+				{
+					YAML::Node opts(YAML::NodeType::Sequence);
+					opts.SetStyle(YAML::EmitterStyle::Flow);
+					for (const QString& item : knownEnum) { opts.push_back(toStd(item)); }
+					mn["enum"] = opts;
+				}
+			}
+			models.push_back(mn);
+		}
+		if (models.size() > 0) { out["controls"] = models; }
+	};
+
+	QString controlsTag;
+	std::map<QString, QString> defaultMap;
+
 	if (info.descriptor->type == Plugin::Type::Instrument)
 	{
 		auto* track = dynamic_cast<InstrumentTrack*>(Track::create(Track::Type::Instrument, Engine::getSong()));
 		if (track)
 		{
-			Instrument* inst = track->loadInstrument(pluginName);
-			if (inst)
+			if (Instrument* inst = track->loadInstrument(pluginName))
 			{
-				// Dump default XML attributes (exact YAML `params:` keys!)
-				QDomDocument doc(QStringLiteral("inspect"));
-				QDomElement root = doc.createElement(QStringLiteral("root"));
-				doc.appendChild(root);
-				const QDomElement saved = inst->saveState(doc, root);
-				const auto attrs = saved.attributes();
-				YAML::Node defaults(YAML::NodeType::Map);
-				QStringList attrKeys;
-				for (int i = 0; i < attrs.count(); ++i) { attrKeys.append(attrs.item(i).nodeName()); }
-				attrKeys.sort();
-				for (const QString& k : attrKeys)
-				{
-					defaults[toStd(k)] = toStd(saved.attribute(k));
-				}
-				if (defaults.size() > 0) { out["default_params"] = defaults; }
-
-				// Walk AutomatableModel children for real ranges & types
-				YAML::Node models(YAML::NodeType::Sequence);
-				for (AutomatableModel* m : inst->findChildren<AutomatableModel*>())
-				{
-					if (!m || m->displayName().isEmpty()) { continue; }
-					YAML::Node mn(YAML::NodeType::Map);
-					mn["label"] = toStd(m->displayName());
-					mn["min"] = m->minValue<float>();
-					mn["max"] = m->maxValue<float>();
-					mn["step"] = m->step<float>();
-					mn["default"] = m->initValue<float>();
-					if (auto* cb = dynamic_cast<ComboBoxModel*>(m))
-					{
-						YAML::Node opts(YAML::NodeType::Sequence);
-						opts.SetStyle(YAML::EmitterStyle::Flow);
-						for (int idx = 0; idx < cb->size(); ++idx) { opts.push_back(toStd(cb->itemText(idx))); }
-						mn["options"] = opts;
-					}
-					models.push_back(mn);
-				}
-				if (models.size() > 0) { out["controls"] = models; }
+				populateControlsAndDefaults(inst, inst, controlsTag, defaultMap);
 			}
 		}
 	}
+	else if (info.descriptor->type == Plugin::Type::Effect)
+	{
+		EffectChain fxChain(nullptr);
+		Effect* eff = Effect::instantiate(pluginName, &fxChain, nullptr);
+		if (eff && eff->isOkay() && eff->controls())
+		{
+			EffectControls* ctrls = eff->controls();
+			out["controls_tag"] = toStd(ctrls->nodeName());
+			populateControlsAndDefaults(ctrls, ctrls, controlsTag, defaultMap);
+		}
+		delete eff;
+	}
 
 	Engine::destroy();
+
+	if (yamlSnippet)
+	{
+		YAML::Node snippet(YAML::NodeType::Map);
+		if (info.descriptor->type == Plugin::Type::Instrument)
+		{
+			snippet["name"] = info.descriptor->displayName ? info.descriptor->displayName : info.descriptor->name;
+			snippet["type"] = "instrument";
+			snippet["instrument"] = info.descriptor->name;
+			snippet["vol"] = 75;
+			snippet["mixer_channel"] = 0;
+			YAML::Node params(YAML::NodeType::Map);
+			int count = 0;
+			for (const auto& [k, v] : defaultMap)
+			{
+				if (v.size() > 128) { continue; }
+				params[toStd(k)] = toStd(v);
+				if (++count >= 16 && !fullBlobs) { break; }
+			}
+			if (params.size() > 0) { snippet["params"] = params; }
+		}
+		else
+		{
+			YAML::Node effEntry(YAML::NodeType::Map);
+			effEntry["name"] = info.descriptor->name;
+			effEntry["on"] = true;
+			effEntry["wet"] = 1.0;
+			if (!controlsTag.isEmpty())
+			{
+				YAML::Node ctrl(YAML::NodeType::Map);
+				ctrl["tag"] = toStd(controlsTag);
+				YAML::Node attrs(YAML::NodeType::Map);
+				int count = 0;
+				for (const auto& [k, v] : defaultMap)
+				{
+					if (v.size() > 128) { continue; }
+					attrs[toStd(k)] = toStd(v);
+					if (++count >= 16 && !fullBlobs) { break; }
+				}
+				if (attrs.size() > 0) { ctrl["attrs"] = attrs; }
+				YAML::Node ctrlSeq(YAML::NodeType::Sequence);
+				ctrlSeq.push_back(ctrl);
+				effEntry["controls"] = ctrlSeq;
+			}
+			YAML::Node effSeq(YAML::NodeType::Sequence);
+			effSeq.push_back(effEntry);
+			YAML::Node fxChainNode(YAML::NodeType::Map);
+			fxChainNode["enabled"] = true;
+			fxChainNode["effects"] = effSeq;
+			snippet["fx_chain"] = fxChainNode;
+		}
+		writeOut(snippet, fmt);
+		return EXIT_SUCCESS;
+	}
+
 	writeOut(out, fmt);
 	return EXIT_SUCCESS;
 }
@@ -970,6 +2025,27 @@ int CodepositorCli::cmdDescribePlugin(const QStringList& rawArgs)
 int CodepositorCli::cmdSynth(const QStringList& rawArgs)
 {
 	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor synth \"<expr>\" -o <out.wav> [options...]\n"
+			<< "Options:\n"
+			<< "  --expr-r \"<expr>\"     Right channel expression for stereo synthesis\n"
+			<< "  -d, --duration <sec>  Duration in seconds (default: 1.0)\n"
+			<< "  -s, --samplerate <hz> Sample rate (default: 44100)\n"
+			<< "  -f, --freq <hz>       Base frequency variable 'f' (default: 220)\n"
+			<< "  --lowpass <hz>        Post-process 2-pole Butterworth low-pass filter\n"
+			<< "  --highpass <hz>       Post-process 2-pole Butterworth high-pass filter\n"
+			<< "  --fade-in <sec>       Cosine fade-in duration\n"
+			<< "  --fade-out <sec>      Cosine fade-out duration\n"
+			<< "  --fade-loop <sec>     Seamless crossfade loop overlap duration\n"
+			<< "  --bytebeat            Wrap integer output 0..255 -> -1..+1\n"
+			<< "  --no-normalize        Keep raw amplitude (clamped to [-1, 1])\n"
+			<< "Built-ins: t, i, sr, dur, f, pi, tau, sin, cos, tanh, exp, abs, clamp, sinew, saww,\n"
+			<< "           squarew, trianglew, env(att,dec), noise(), pink(), lp(x,hz,q), hp(x,hz,q), bp(x,hz,q)\n";
+		return EXIT_SUCCESS;
+	}
+
 	const OutputFormat fmt = extractFormat(args);
 
 	ProceduralSynthOptions opts;
@@ -978,18 +2054,29 @@ int CodepositorCli::cmdSynth(const QStringList& rawArgs)
 	const QString durStr = takeOptionValue(args, QStringLiteral("--duration"), QStringLiteral("-d"));
 	const QString srStr = takeOptionValue(args, QStringLiteral("--samplerate"), QStringLiteral("-s"));
 	const QString freqStr = takeOptionValue(args, QStringLiteral("--freq"), QStringLiteral("-f"));
+	const QString lpStr = takeOptionValue(args, QStringLiteral("--lowpass"));
+	const QString hpStr = takeOptionValue(args, QStringLiteral("--highpass"));
+	const QString fiStr = takeOptionValue(args, QStringLiteral("--fade-in"));
+	const QString foStr = takeOptionValue(args, QStringLiteral("--fade-out"));
+	const QString flStr = takeOptionValue(args, QStringLiteral("--fade-loop"));
 	opts.bytebeatMode = takeFlag(args, QStringLiteral("--bytebeat"));
 	if (takeFlag(args, QStringLiteral("--no-normalize"))) { opts.normalize = false; }
 
 	if (!durStr.isEmpty()) { opts.durationSec = durStr.toDouble(); }
 	if (!srStr.isEmpty()) { opts.sampleRate = srStr.toInt(); }
 	if (!freqStr.isEmpty()) { opts.baseFreqHz = freqStr.toDouble(); }
+	if (!lpStr.isEmpty()) { opts.lowpassHz = lpStr.toDouble(); }
+	if (!hpStr.isEmpty()) { opts.highpassHz = hpStr.toDouble(); }
+	if (!fiStr.isEmpty()) { opts.fadeInSec = fiStr.toDouble(); }
+	if (!foStr.isEmpty()) { opts.fadeOutSec = foStr.toDouble(); }
+	if (!flStr.isEmpty()) { opts.fadeLoopSec = flStr.toDouble(); }
 
 	if (args.isEmpty() || outPath.isEmpty())
 	{
 		QTextStream err(stderr);
 		err << "Usage: codepositor synth \"<expr>\" -o <out.wav> [--expr-r \"<expr>\"] "
-			<< "[--duration 1.0] [--samplerate 44100] [--freq 220] [--bytebeat] [--no-normalize]\n";
+			<< "[--duration 1.0] [--samplerate 44100] [--freq 220] [--lowpass Hz] [--highpass Hz] "
+			<< "[--fade-in s] [--fade-out s] [--fade-loop s] [--bytebeat] [--no-normalize]\n";
 		return EXIT_FAILURE;
 	}
 
@@ -1015,6 +2102,13 @@ int CodepositorCli::cmdSynth(const QStringList& rawArgs)
 int CodepositorCli::cmdIndex(const QStringList& rawArgs)
 {
 	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor index [--rebuild] [--project <dir>] [--factory-out <yaml>]\n";
+		return EXIT_SUCCESS;
+	}
+
 	const OutputFormat fmt = extractFormat(args);
 	ConfigManager::inst()->loadConfigFile();
 
@@ -1062,6 +2156,25 @@ int CodepositorCli::cmdIndex(const QStringList& rawArgs)
 int CodepositorCli::cmdSearchAssets(const QStringList& rawArgs)
 {
 	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor search-assets [query] [options...]\n"
+			<< "Options:\n"
+			<< "  -q, --query <text>       Keyword search across name, path, and tags\n"
+			<< "  --scope <project|user|factory>\n"
+			<< "  -k, --kind <sample|preset>\n"
+			<< "  -c, --category <cat>\n"
+			<< "  --bright <dark|warm|bright>\n"
+			<< "  --sub-min <0..1>         Minimum sub+bass energy ratio\n"
+			<< "  --decay-max <ms>         Maximum decay time in ms\n"
+			<< "  --tonal / --noisy        Filter by harmonicity\n"
+			<< "  --include-unavailable    Include presets for plugins not compiled in this build\n"
+			<< "  -l, --limit <n>          Maximum results (default: 25)\n"
+			<< "  -p, --project <dir>      Project directory (default: current working directory)\n";
+		return EXIT_SUCCESS;
+	}
+
 	const OutputFormat fmt = extractFormat(args);
 	ConfigManager::inst()->loadConfigFile();
 
@@ -1077,6 +2190,7 @@ int CodepositorCli::cmdSearchAssets(const QStringList& rawArgs)
 	if (!decayMaxStr.isEmpty()) { q.decayMaxMs = decayMaxStr.toFloat(); }
 	if (takeFlag(args, QStringLiteral("--tonal"))) { q.tonalFilter = 1; }
 	if (takeFlag(args, QStringLiteral("--noisy"))) { q.tonalFilter = 0; }
+	if (takeFlag(args, QStringLiteral("--include-unavailable"))) { q.includeUnavailable = true; }
 	const QString limitStr = takeOptionValue(args, QStringLiteral("--limit"), QStringLiteral("-l"));
 	if (!limitStr.isEmpty()) { q.limit = limitStr.toInt(); }
 	const QString proj = takeOptionValue(args, QStringLiteral("--project"), QStringLiteral("-p"));
@@ -1096,11 +2210,29 @@ int CodepositorCli::cmdSearchAssets(const QStringList& rawArgs)
 int CodepositorCli::cmdRender(const QStringList& rawArgs)
 {
 	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor render [project-dir] -o <out.wav|mp3|flac|ogg|stems-dir> [options...]\n"
+			<< "Options:\n"
+			<< "  -o, --output <path>        Output file (or directory when --stems is set)\n"
+			<< "  --bars <START-END>         1-based inclusive bar slice (e.g. 5-8)\n"
+			<< "  --preroll <bars>           Preroll bars before --bars start (e.g. 1b), trimmed from WAV\n"
+			<< "  --tracks <slug1,slug2>     Render only matching track slugs (or names)\n"
+			<< "  --stems                    Export one file per track named <slug>.<ext>\n"
+			<< "  -f, --audio-format <ext>   Override audio format (wav, flac, ogg, mp3)\n"
+			<< "  -s, --samplerate <hz>      Sample rate (default: 44100)\n"
+			<< "  -b, --bitrate <kbps>       Bitrate for compressed formats (default: 192)\n"
+			<< "  -a, --float                32-bit float WAV depth\n";
+		return EXIT_SUCCESS;
+	}
+
 	const OutputFormat outFmt = extractFormat(args);
 
 	const QString outputPath = takeOptionValue(args, QStringLiteral("--output"), QStringLiteral("-o"));
 	const QString audioFmtStr = takeOptionValue(args, QStringLiteral("--audio-format"), QStringLiteral("-f"));
 	const QString barsSpec = takeOptionValue(args, QStringLiteral("--bars"));
+	const QString prerollSpec = takeOptionValue(args, QStringLiteral("--preroll"));
 	const QString tracksFilter = takeOptionValue(args, QStringLiteral("--tracks"));
 	const QString srStr = takeOptionValue(args, QStringLiteral("--samplerate"), QStringLiteral("-s"));
 	const QString brStr = takeOptionValue(args, QStringLiteral("--bitrate"), QStringLiteral("-b"));
@@ -1112,7 +2244,7 @@ int CodepositorCli::cmdRender(const QStringList& rawArgs)
 	{
 		QTextStream err(stderr);
 		err << "Usage: codepositor render [project-dir] -o <out.wav|mp3|flac|ogg|stems-dir> "
-			<< "[--bars START-END] [--tracks slug1,slug2] [--stems] [-s 44100] [-b 192] [--float]\n";
+			<< "[--bars START-END] [--preroll 1b] [--tracks slug1,slug2] [--stems] [-s 44100] [-b 192] [--float]\n";
 		return EXIT_FAILURE;
 	}
 
@@ -1126,11 +2258,21 @@ int CodepositorCli::cmdRender(const QStringList& rawArgs)
 	if (ext == QStringLiteral(".")) { ext = QStringLiteral(".wav"); }
 	const auto exportFmt = ProjectRenderer::getFileFormatFromExtension(ext);
 
-	QString errMsg;
-	if (!renderProjectSync(inputPath, outputPath, exportFmt, os, stemsMode, barsSpec, tracksFilter, &errMsg))
+	RenderSyncOptions ro;
+	ro.inputPath = inputPath;
+	ro.outputPath = outputPath;
+	ro.format = exportFmt;
+	ro.settings = os;
+	ro.stemsMode = stemsMode;
+	ro.barsSpec = barsSpec;
+	ro.prerollSpec = prerollSpec;
+	ro.tracksFilter = tracksFilter;
+
+	const RenderSyncResult res = renderProjectSync(ro);
+	if (!res.ok)
 	{
 		QTextStream err(stderr);
-		err << "Error: " << errMsg << "\n";
+		err << "Error: " << res.error << "\n";
 		return EXIT_FAILURE;
 	}
 
@@ -1140,15 +2282,140 @@ int CodepositorCli::cmdRender(const QStringList& rawArgs)
 	out["output"] = toStd(outputPath);
 	out["mode"] = stemsMode ? "stems" : "mix";
 	if (!barsSpec.isEmpty()) { out["bars"] = toStd(barsSpec); }
+	if (!prerollSpec.isEmpty()) { out["preroll"] = toStd(prerollSpec); }
 	if (!tracksFilter.isEmpty()) { out["tracks"] = toStd(tracksFilter); }
 	out["sample_rate"] = sampleRate;
+	if (stemsMode && !res.renderedStems.empty())
+	{
+		YAML::Node stemList(YAML::NodeType::Sequence);
+		for (const auto& [slug, path] : res.renderedStems)
+		{
+			YAML::Node s(YAML::NodeType::Map);
+			s.SetStyle(YAML::EmitterStyle::Flow);
+			s["slug"] = toStd(slug);
+			s["file"] = toStd(path);
+			stemList.push_back(s);
+		}
+		out["stems"] = stemList;
+	}
+	if (!res.warnings.isEmpty())
+	{
+		YAML::Node w(YAML::NodeType::Sequence);
+		for (const QString& msg : res.warnings) { w.push_back(toStd(msg)); }
+		out["warnings"] = w;
+	}
 	writeOut(out, outFmt);
+	return EXIT_SUCCESS;
+}
+
+int CodepositorCli::cmdMixReport(const QStringList& rawArgs)
+{
+	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor mix-report [project-dir] [--bars START-END] [--preroll 1b]\n"
+			<< "Render master mix and every track stem in one command and report loudness, peaks, clipping, EQ centroid & stereo width.\n";
+		return EXIT_SUCCESS;
+	}
+
+	const OutputFormat fmt = extractFormat(args);
+	const QString barsSpec = takeOptionValue(args, QStringLiteral("--bars"));
+	const QString prerollSpec = takeOptionValue(args, QStringLiteral("--preroll"));
+	const QString projectDir = args.isEmpty() ? QDir::currentPath() : args.first();
+
+	QTemporaryDir tmpDir;
+	if (!tmpDir.isValid())
+	{
+		QTextStream err(stderr);
+		err << "Error: failed to create temporary directory for mix-report\n";
+		return EXIT_FAILURE;
+	}
+
+	const OutputSettings os(44100, 192, OutputSettings::BitDepth::Depth16Bit, OutputSettings::StereoMode::JointStereo);
+
+	// Render master mix + per-track stems in a single Engine session
+	const QString masterWav = tmpDir.filePath(QStringLiteral("master.wav"));
+	const QString stemsDir = tmpDir.filePath(QStringLiteral("stems"));
+	RenderSyncOptions masterOpts;
+	masterOpts.inputPath = projectDir;
+	masterOpts.outputPath = masterWav;
+	masterOpts.stemsOutputDir = stemsDir;
+	masterOpts.format = ProjectRenderer::ExportFileFormat::Wave;
+	masterOpts.settings = os;
+	masterOpts.stemsMode = false;
+	masterOpts.barsSpec = barsSpec;
+	masterOpts.prerollSpec = prerollSpec;
+
+	const RenderSyncResult masterRes = renderProjectSync(masterOpts);
+	if (!masterRes.ok)
+	{
+		QTextStream err(stderr);
+		err << "Error: " << masterRes.error << "\n";
+		return EXIT_FAILURE;
+	}
+
+	const AudioAnalysisReport masterRep = AudioAnalyzer::analyzeFile(masterWav);
+	if (!masterRep.ok)
+	{
+		QTextStream err(stderr);
+		err << "Error: " << masterRep.error << "\n";
+		return EXIT_FAILURE;
+	}
+
+	YAML::Node out(YAML::NodeType::Map);
+	out["project"] = toStd(projectDir);
+	if (!barsSpec.isEmpty()) { out["bars"] = toStd(barsSpec); }
+	if (!prerollSpec.isEmpty()) { out["preroll"] = toStd(prerollSpec); }
+	out["master"] = analysisToYaml(masterRep);
+
+	// Order stems by slug ascending for predictable reading
+	auto stems = masterRes.renderedStems;
+	std::sort(stems.begin(), stems.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+
+	YAML::Node trackSeq(YAML::NodeType::Sequence);
+	for (const auto& [slug, wavPath] : stems)
+	{
+		const AudioAnalysisReport rep = AudioAnalyzer::analyzeFile(wavPath);
+		YAML::Node tn(YAML::NodeType::Map);
+		tn.SetStyle(YAML::EmitterStyle::Flow);
+		tn["slug"] = toStd(slug);
+		tn["silent"] = rep.ok ? rep.isSilent : true;
+		if (rep.ok)
+		{
+			tn["peak_db"] = round2(rep.peakDb);
+			tn["lufs_approx_db"] = round2(rep.lufsApproxDb);
+			tn["clipping_samples"] = rep.clippingSamples;
+			tn["centroid_hz"] = round2(rep.spectralCentroidHz);
+			tn["stereo_width"] = round2(rep.stereoWidth);
+			tn["lr_correlation"] = round2(rep.lrCorrelation);
+		}
+		trackSeq.push_back(tn);
+	}
+	out["tracks"] = trackSeq;
+
+	if (!masterRes.warnings.isEmpty())
+	{
+		YAML::Node w(YAML::NodeType::Sequence);
+		for (const QString& msg : masterRes.warnings) { w.push_back(toStd(msg)); }
+		out["warnings"] = w;
+	}
+
+	writeOut(out, fmt);
 	return EXIT_SUCCESS;
 }
 
 int CodepositorCli::cmdAnalyze(const QStringList& rawArgs)
 {
 	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor analyze <audio-file|project-dir> [--from T] [--to T] [--bpm N]\n"
+			<< "Analyze loudness, clipping, 7-band EQ, spectral centroid, stereo width & decay.\n";
+		return EXIT_SUCCESS;
+	}
+
 	const OutputFormat fmt = extractFormat(args);
 	const QString fromStr = takeOptionValue(args, QStringLiteral("--from"));
 	const QString toStr = takeOptionValue(args, QStringLiteral("--to"));
@@ -1167,13 +2434,16 @@ int CodepositorCli::cmdAnalyze(const QStringList& rawArgs)
 	if (ProjectYamlFormat::isProjectPath(audioFile))
 	{
 		const QString tmpWav = tmpDir.filePath(QStringLiteral("analyze_render.wav"));
-		OutputSettings os(44100, 160, OutputSettings::BitDepth::Depth16Bit, OutputSettings::StereoMode::JointStereo);
-		QString errMsg;
-		if (!renderProjectSync(audioFile, tmpWav, ProjectRenderer::ExportFileFormat::Wave,
-			os, false, QString(), QString(), &errMsg))
+		RenderSyncOptions ro;
+		ro.inputPath = audioFile;
+		ro.outputPath = tmpWav;
+		ro.format = ProjectRenderer::ExportFileFormat::Wave;
+		ro.settings = OutputSettings(44100, 160, OutputSettings::BitDepth::Depth16Bit, OutputSettings::StereoMode::JointStereo);
+		const RenderSyncResult rr = renderProjectSync(ro);
+		if (!rr.ok)
 		{
 			QTextStream err(stderr);
-			err << "Error: " << errMsg << "\n";
+			err << "Error: " << rr.error << "\n";
 			return EXIT_FAILURE;
 		}
 		audioFile = tmpWav;
@@ -1199,6 +2469,13 @@ int CodepositorCli::cmdAnalyze(const QStringList& rawArgs)
 int CodepositorCli::cmdAnalyzeRef(const QStringList& rawArgs)
 {
 	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor analyze-ref <audio-file> [--role auto|melody|bass|drums|chords] [--from T] [--to T] [--bpm N]\n";
+		return EXIT_SUCCESS;
+	}
+
 	const OutputFormat fmt = extractFormat(args);
 	const QString roleStr = takeOptionValue(args, QStringLiteral("--role"), QStringLiteral("-r")).toLower();
 	const QString fromStr = takeOptionValue(args, QStringLiteral("--from"));
@@ -1290,6 +2567,14 @@ int CodepositorCli::cmdAnalyzeRef(const QStringList& rawArgs)
 int CodepositorCli::cmdMatchAssets(const QStringList& rawArgs)
 {
 	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor match-assets <audio-file> [--kind sample|preset] [--category <cat>] "
+			<< "[--from T] [--to T] [--top 10] [--project <dir>]\n";
+		return EXIT_SUCCESS;
+	}
+
 	const OutputFormat fmt = extractFormat(args);
 	ConfigManager::inst()->loadConfigFile();
 
@@ -1342,6 +2627,15 @@ int CodepositorCli::cmdMatchAssets(const QStringList& rawArgs)
 int CodepositorCli::cmdCompare(const QStringList& rawArgs)
 {
 	QStringList args = rawArgs;
+	if (wantHelp(args))
+	{
+		QTextStream out(stdout);
+		out << "Usage: codepositor compare <candidate.wav> <reference.wav> "
+			<< "[--from T] [--to T] [--ref-from T] [--ref-to T] [--bpm N]\n"
+			<< "All delta values are computed as (candidate - reference).\n";
+		return EXIT_SUCCESS;
+	}
+
 	const OutputFormat fmt = extractFormat(args);
 	const QString fromStr = takeOptionValue(args, QStringLiteral("--from"));
 	const QString toStr = takeOptionValue(args, QStringLiteral("--to"));
