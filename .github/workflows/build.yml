@@ -543,5 +543,7 @@ jobs:
           fi
           TAG="${GITHUB_REF_NAME}"
           gh release create "${TAG}" "${files[@]}" \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "Codepositor ${TAG}" \
-            --generate-notes || gh release upload "${TAG}" "${files[@]}" --clobber
+            --generate-notes || \
+            gh release upload "${TAG}" "${files[@]}" --repo "${GITHUB_REPOSITORY}" --clobber

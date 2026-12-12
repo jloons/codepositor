@@ -100,9 +100,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 	libsamplerate0 \
 	libsdl2-2.0-0 \
 	libsndfile1 \
+	libsndio7.0 \
 	libvorbis0a \
 	libvorbisenc2 \
 	libvorbisfile3 \
+	libx11-6 \
 	libyaml-cpp0.8 \
 	&& rm -rf /var/lib/apt/lists/*
 
@@ -112,7 +114,9 @@ COPY --from=builder /opt/stage/usr/lib/codepositor /usr/lib/codepositor
 COPY --from=builder /opt/stage/usr/share/codepositor /usr/share/codepositor
 COPY --from=builder /opt/stage/usr/share/man/man1/codepositor.1 /usr/share/man/man1/codepositor.1
 COPY containers/entrypoint.sh /usr/local/bin/codepositor-entrypoint.sh
-RUN chmod +x /usr/local/bin/codepositor-entrypoint.sh
+RUN chmod +x /usr/local/bin/codepositor-entrypoint.sh \
+	&& ! ldd /usr/bin/codepositor /usr/lib/codepositor/*.so | grep -q "not found" \
+	&& QT_QPA_PLATFORM=offscreen /usr/bin/codepositor --version
 
 # Create clean non-root default user and writable workspace/home (also supports Docker -u UID:GID)
 RUN useradd -m -s /bin/bash codepositor \
@@ -162,6 +166,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /opt/stage/usr/bin/codepositor-studio /usr/bin/codepositor-studio
 COPY --from=builder /opt/stage/usr/share/applications/codepositor-studio.desktop /usr/share/applications/codepositor-studio.desktop
+RUN ! ldd /usr/bin/codepositor-studio | grep -q "not found"
 
 ENV CODEPOSITOR_VARIANT=gui \
 	CODEPOSITOR_DISPLAY=auto \
