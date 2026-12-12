@@ -31,6 +31,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 	libsdl2-dev \
 	libsndfile1-dev \
 	libvorbis-dev \
+	libx11-dev \
 	libyaml-cpp-dev \
 	lv2-dev \
 	ninja-build \
@@ -43,17 +44,26 @@ WORKDIR /src
 COPY . .
 
 # Optional CMake arguments (override at build time if desired)
-ARG CMAKE_EXTRA_ARGS="-DWANT_VST=OFF -DWANT_CARLA=OFF -DWANT_SF2=OFF -DWANT_GIG=OFF -DWANT_STK=OFF -DWANT_JACK=OFF -DWANT_PORTAUDIO=OFF -DWANT_CALF=OFF -DWANT_CMT=OFF -DWANT_SWH=OFF -DWANT_TAP=OFF -DWANT_SID=OFF -DSKIP_SUBMODULES=doc/wiki;src/3rdparty/jack2"
-ARG PLUGIN_LIST="TripleOscillator;Kicker;AudioFileProcessor;Xpressive;Lb302;Monstro;BitInvader;Organic;Vibed;Watsyn;Eq;Compressor;Delay;ReverbSC;BassBooster;Amplifier;StereoEnhancer;WaveShaper;PeakControllerEffect;MidiImport;MidiExport"
+ARG CODEPOSITOR_VERSION=""
+ARG SKIP_SUBMODULES="doc/wiki;src/3rdparty/jack2;src/3rdparty/qt5-x11embed"
+ARG CMAKE_EXTRA_ARGS="-DWANT_VST=OFF -DWANT_CARLA=OFF -DWANT_SF2=OFF -DWANT_GIG=OFF -DWANT_STK=OFF -DWANT_JACK=OFF -DWANT_PORTAUDIO=OFF -DWANT_CALF=OFF -DWANT_CMT=OFF -DWANT_SWH=OFF -DWANT_TAP=OFF -DWANT_SID=OFF"
+ARG PLUGIN_LIST="TripleOscillator;Kicker;AudioFileProcessor;Xpressive;Lb302;Monstro;BitInvader;Organic;Vibed;Watsyn;Eq;Compressor;Delay;ReverbSC;BassBooster;Amplifier;StereoEnhancer;WaveShaper;PeakControllerEffect;Lv2Effect;Lv2Instrument;MidiImport;MidiExport"
 
-RUN cmake -S /src -B /tmp/build -G Ninja \
-	-DCMAKE_BUILD_TYPE=Release \
-	-DCMAKE_INSTALL_PREFIX=/usr \
-	-DPLUGIN_LIST="${PLUGIN_LIST}" \
-	${CMAKE_EXTRA_ARGS} \
-	&& cmake --build /tmp/build -j"$(nproc)" \
-	&& DESTDIR=/opt/stage cmake --install /tmp/build --prefix /usr \
-	&& strip --strip-unneeded /opt/stage/usr/bin/codepositor /opt/stage/usr/bin/codepositor-studio || true
+RUN set -eux; \
+	VER_FLAG=""; \
+	if [ -n "${CODEPOSITOR_VERSION}" ]; then VER_FLAG="-DFORCE_VERSION=${CODEPOSITOR_VERSION}"; fi; \
+	cmake -S /src -B /tmp/build -G Ninja \
+		-DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_INSTALL_PREFIX=/usr \
+		-DPLUGIN_LIST="${PLUGIN_LIST}" \
+		-DSKIP_SUBMODULES="${SKIP_SUBMODULES}" \
+		${VER_FLAG} \
+		${CMAKE_EXTRA_ARGS}; \
+	cmake --build /tmp/build -j"$(nproc)"; \
+	DESTDIR=/opt/stage cmake --install /tmp/build --prefix /usr; \
+	test -x /opt/stage/usr/bin/codepositor; \
+	test -x /opt/stage/usr/bin/codepositor-studio; \
+	(strip --strip-unneeded /opt/stage/usr/bin/codepositor /opt/stage/usr/bin/codepositor-studio || true)
 
 # Precompute factory acoustic asset index into the staged share tree
 RUN mkdir -p /opt/stage/usr/share/codepositor/index \

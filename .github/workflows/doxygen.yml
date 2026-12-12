@@ -1,11 +1,7 @@
 ---
 name: doxygen
-on:
-  workflow_dispatch: # allow manual run
-  push:
-    branches: # only auto-run on pushing to main|master branch
-      - main
-      - master
+'on':
+  workflow_dispatch: # manual only so pushes to master do not overwrite the 0install GitHub Pages feed
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true

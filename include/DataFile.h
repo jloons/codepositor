@@ -103,6 +103,16 @@ public:
 		return m_type;
 	}
 
+	const QString& originalCreatorVersion() const
+	{
+		return m_originalCreatorVersion;
+	}
+
+	unsigned int originalFileVersion() const
+	{
+		return m_originalFileVersion;
+	}
+
 	unsigned int legacyFileVersion();
 
 private:
@@ -168,6 +178,8 @@ private:
 	QDomElement m_head;
 	Type m_type;
 	unsigned int m_fileVersion;
+	QString m_originalCreatorVersion;
+	unsigned int m_originalFileVersion = 0;
 } ;
 
 

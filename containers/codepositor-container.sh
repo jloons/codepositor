@@ -26,6 +26,7 @@ CONTAINER_NAME=""
 KEEP_CONTAINER=0
 SHELL_MODE=0
 DRY_RUN=0
+NO_CACHE=0
 
 usage() {
 	cat <<'EOF'
@@ -59,6 +60,7 @@ Options:
   --keep                     Keep container after exit instead of passing --rm
                              (preserves installed CLI agents inside the container).
   --shell                    Start an interactive bash shell inside the container.
+  --no-cache                 Disable container layer cache during `build`.
   --dry-run                  Print the resolved podman/docker command without executing it.
   -h, --help                 Show this help message and exit.
 
@@ -140,6 +142,30 @@ exec_or_echo() {
 	fi
 }
 
+ensure_submodules() {
+	if [[ "${DRY_RUN}" -eq 1 || ! -e "${REPO_ROOT}/.git" ]] || ! command -v git >/dev/null 2>&1; then
+		return 0
+	fi
+	local -a required_subs=(
+		src/3rdparty/ringbuffer
+		src/3rdparty/hiir/hiir
+		src/3rdparty/weakjack/weakjack
+		plugins/Xpressive/exprtk
+		plugins/MidiImport/portsmf
+	)
+	local -a missing=()
+	local sub
+	for sub in "${required_subs[@]}"; do
+		if [[ ! -d "${REPO_ROOT}/${sub}" ]] || [[ -z "$(ls -A "${REPO_ROOT}/${sub}" 2>/dev/null)" ]]; then
+			missing+=("${sub}")
+		fi
+	done
+	if [[ ${#missing[@]} -gt 0 ]]; then
+		echo "Initializing required git submodules: ${missing[*]}" >&2
+		git -C "${REPO_ROOT}" submodule update --init --depth 1 "${missing[@]}"
+	fi
+}
+
 cmd_build() {
 	local rt
 	rt="$(detect_engine)"
@@ -148,16 +174,32 @@ cmd_build() {
 		target="all"
 	fi
 
+	ensure_submodules
+
+	local -a build_flags=(-f "${CONTAINERFILE}")
+	if [[ "${NO_CACHE}" -eq 1 ]]; then
+		build_flags+=(--no-cache)
+	fi
+
+	if [[ -e "${REPO_ROOT}/.git" ]] && command -v git >/dev/null 2>&1; then
+		local ver
+		ver="$(git -C "${REPO_ROOT}" describe --tags --abbrev=0 2>/dev/null || true)"
+		ver="${ver#v}"
+		if [[ -n "${ver}" ]]; then
+			build_flags+=(--build-arg "CODEPOSITOR_VERSION=${ver}")
+		fi
+	fi
+
 	case "${target}" in
 		cli)
-			exec_or_echo "${rt}" build -f "${CONTAINERFILE}" --target cli -t "${IMAGE_PREFIX}:cli" "${REPO_ROOT}"
+			exec_or_echo "${rt}" build "${build_flags[@]}" --target cli -t "${IMAGE_PREFIX}:cli" "${REPO_ROOT}"
 			;;
 		gui)
-			exec_or_echo "${rt}" build -f "${CONTAINERFILE}" --target gui -t "${IMAGE_PREFIX}:gui" "${REPO_ROOT}"
+			exec_or_echo "${rt}" build "${build_flags[@]}" --target gui -t "${IMAGE_PREFIX}:gui" "${REPO_ROOT}"
 			;;
 		all)
-			exec_or_echo "${rt}" build -f "${CONTAINERFILE}" --target cli -t "${IMAGE_PREFIX}:cli" "${REPO_ROOT}"
-			exec_or_echo "${rt}" build -f "${CONTAINERFILE}" --target gui -t "${IMAGE_PREFIX}:gui" "${REPO_ROOT}"
+			exec_or_echo "${rt}" build "${build_flags[@]}" --target cli -t "${IMAGE_PREFIX}:cli" "${REPO_ROOT}"
+			exec_or_echo "${rt}" build "${build_flags[@]}" --target gui -t "${IMAGE_PREFIX}:gui" "${REPO_ROOT}"
 			;;
 		*)
 			echo "Error: invalid build variant '${target}' (expected cli, gui, or all)." >&2
@@ -359,6 +401,10 @@ while [[ $# -gt 0 ]]; do
 			;;
 		--shell)
 			SHELL_MODE=1
+			shift
+			;;
+		--no-cache)
+			NO_CACHE=1
 			shift
 			;;
 		--dry-run)

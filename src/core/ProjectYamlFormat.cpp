@@ -2053,9 +2053,12 @@ bool ProjectYamlFormat::importModernLmmsProject(const QString& lmmsFilePath, con
 		return false;
 	}
 
-	// Enforce modern LMMS projects only (1.2.0+ or numeric file version >= 15)
-	const QString creatorVerStr = root.attribute(QStringLiteral("creatorversion"));
-	if (!creatorVerStr.isEmpty())
+	// Enforce modern LMMS projects only (1.2.0+ or numeric file version >= 15).
+	// Use originalCreatorVersion()/originalFileVersion() captured prior to DataFile::upgrade(),
+	// because upgrade() overwrites creatorversion with the current Codepositor build version.
+	const QString creatorVerStr = dataFile.originalCreatorVersion();
+	const unsigned int origFileVer = dataFile.originalFileVersion();
+	if (!creatorVerStr.isEmpty() && origFileVer < 15)
 	{
 		const ProjectVersion creatorVer(creatorVerStr);
 		if (creatorVer < ProjectVersion("1.2.0"))

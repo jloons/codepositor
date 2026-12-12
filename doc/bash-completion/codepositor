@@ -1,8 +1,9 @@
+# shellcheck shell=bash
 # bash completion for codepositor                                -*- shell-script -*-
 
 _codepositor()
 {
-	local cur prev words cword
+	local cur prev
 	cur="${COMP_WORDS[COMP_CWORD]}"
 	prev="${COMP_WORDS[COMP_CWORD-1]}"
 

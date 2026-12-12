@@ -1737,6 +1737,10 @@ void DataFile::loadData( const QByteArray & _data, const QString & _sourceFile )
 		if( !success ) qWarning("File Version conversion failure.");
 	}
 
+	// Preserve original file metadata before upgrade() rewrites creatorversion to LMMS_VERSION
+	m_originalFileVersion = m_fileVersion;
+	m_originalCreatorVersion = root.attribute("creatorversion");
+
 	if (root.hasAttribute("creatorversion"))
 	{
 		using gui::SongEditor;
