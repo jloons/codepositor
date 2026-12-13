@@ -46,13 +46,13 @@ See [doc/0install.md](doc/0install.md) for details, updates, and release signing
 
 ### Option 2: Run with Podman or Docker (Debian Multi-Stage Containers)
 
-Clean Debian runtime images (no source code or build dependencies in the final image) with two variants (`cli` and `gui`, supporting automatic Wayland / X11 / headless detection) and automatic `$HOME/codepositor-projects` workspace mounting:
+Clean Debian runtime images (no source code or build dependencies in the final image) with two variants (`cli` and `gui`, supporting automatic Wayland / X11 / headless detection) and automatic `~/Documents/codepositor/projects` (XDG Documents) workspace mounting:
 
 ```bash
 # Build both codepositor:cli and codepositor:gui images
 ./containers/codepositor-container.sh build
 
-# Auto-detect Wayland/X11/headless and launch (uses $HOME/codepositor-projects by default)
+# Auto-detect Wayland/X11/headless and launch (uses ~/Documents/codepositor/projects by default)
 ./containers/codepositor-container.sh run
 
 # Or start a persistent shell to install and run any CLI AI agent inside the container

@@ -7,7 +7,7 @@ As an alternative to `0install` or host compilation, Codepositor provides a clea
   * `codepositor:cli` — minimal headless runtime containing only `codepositor` CLI, plugins, factory data, `git`, `curl`, and `bash`.
   * `codepositor:gui` — full runtime containing both `codepositor` CLI and `codepositor-studio` GUI with both **Wayland** and **X11** Qt platform backends.
 * **Automatic environment detection**: `containers/codepositor-container.sh` detects Wayland, X11, or headless environments automatically (defaulting to the `cli` variant when no graphical session is present) while letting you override `--display wayland|x11|headless` explicitly.
-* **Automatic project workspace volume**: if `--dir` is omitted, `$HOME/codepositor-projects` is automatically created and mounted at `/workspace` with host UID ownership preserved.
+* **Automatic project workspace volume**: if `--dir` is omitted, `$(xdg-user-dir DOCUMENTS)/codepositor/projects` (fallback: `$HOME/Documents/codepositor/projects`, matching native/0install Codepositor) is automatically created and mounted at `/workspace` with host UID ownership preserved.
 * **Ready for CLI AI agents**: start a persistent container shell (`shell --name ... --keep`) and install any CLI coding agent (Claude Code, Gemini CLI, Codex, etc.) right inside the container alongside `codepositor`.
 
 ---
@@ -38,7 +38,7 @@ podman build -f containers/Containerfile --target gui -t codepositor:gui .
 ```bash
 # Wayland/X11 detected -> launches codepositor:gui (codepositor-studio)
 # No graphical display  -> launches codepositor:cli
-# Mounts $HOME/codepositor-projects -> /workspace by default
+# Mounts ~/Documents/codepositor/projects (or XDG Documents) -> /workspace by default
 ./containers/codepositor-container.sh run
 ```
 
@@ -62,7 +62,7 @@ podman build -f containers/Containerfile --target gui -t codepositor:gui .
 
 ## 3. Running CLI AI Agents Inside the Container
 
-Start a persistent interactive shell so any CLI AI agent or toolchain you install stays available across sessions while editing projects in `$HOME/codepositor-projects` (`/workspace`):
+Start a persistent interactive shell so any CLI AI agent or toolchain you install stays available across sessions while editing projects in `~/Documents/codepositor/projects` (`/workspace`):
 
 ```bash
 ./containers/codepositor-container.sh shell --name codepositor-agent --keep

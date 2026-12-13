@@ -6,7 +6,7 @@
 #   - Two clean multi-stage Debian images: `cli` (headless) and `gui` (CLI + Studio)
 #   - Automatic display detection (Wayland / X11 / headless) with manual override (--display)
 #   - Falls back to CLI variant automatically when no graphical environment is detected
-#   - Auto-creates and mounts $HOME/codepositor-projects as /workspace when --dir is omitted
+#   - Auto-creates and mounts XDG Documents/codepositor/projects (fallback: $HOME/Documents/codepositor/projects) as /workspace when --dir is omitted
 #   - Supports interactive shell (--shell) and persistent containers (--name / --keep)
 #     so users can install and run any CLI AI agent inside the container
 
@@ -51,7 +51,8 @@ Options:
   --audio <auto|pulse|pipewire|alsa|none>
                              Audio passthrough mode for GUI (default: auto).
   -d, --dir <path>           Host directory mounted as /workspace.
-                             Default: $HOME/codepositor-projects (created automatically).
+                             Default: $(xdg-user-dir DOCUMENTS)/codepositor/projects
+                             (fallback: $HOME/Documents/codepositor/projects, created automatically).
   --engine <auto|podman|docker>
                              Container runtime to use (default: auto).
   --image-prefix <name>      Image repository prefix (default: codepositor).
@@ -68,7 +69,7 @@ Examples:
   # Build both clean Debian images (codepositor:cli and codepositor:gui)
   ./containers/codepositor-container.sh build
 
-  # Auto-detect Wayland/X11/headless and launch using $HOME/codepositor-projects
+  # Auto-detect Wayland/X11/headless and launch using ~/Documents/codepositor/projects
   ./containers/codepositor-container.sh run
 
   # Force X11 or Wayland explicitly on a specific project directory
@@ -113,6 +114,18 @@ detect_host_display() {
 		echo "x11"
 	else
 		echo "headless"
+	fi
+}
+
+default_projects_dir() {
+	local docs_dir=""
+	if command -v xdg-user-dir >/dev/null 2>&1; then
+		docs_dir="$(xdg-user-dir DOCUMENTS 2>/dev/null || true)"
+	fi
+	if [[ -n "${docs_dir}" && "${docs_dir}" != "${HOME}" ]]; then
+		echo "${docs_dir}/codepositor/projects"
+	else
+		echo "${HOME}/Documents/codepositor/projects"
 	fi
 }
 
@@ -234,9 +247,9 @@ cmd_run() {
 		display_mode="headless"
 	fi
 
-	# Default host projects directory: $HOME/codepositor-projects
+	# Default host projects directory: matches Qt QStandardPaths::DocumentsLocation + /codepositor/projects
 	if [[ -z "${PROJECTS_DIR}" ]]; then
-		PROJECTS_DIR="${HOME}/codepositor-projects"
+		PROJECTS_DIR="$(default_projects_dir)"
 	fi
 	if [[ "${DRY_RUN}" -eq 0 ]]; then
 		mkdir -p "${PROJECTS_DIR}"
