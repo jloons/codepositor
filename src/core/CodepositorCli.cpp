@@ -188,20 +188,512 @@ bool wantHelp(QStringList& args)
 	return takeFlag(args, QStringLiteral("--help"), QStringLiteral("-h"));
 }
 
-bool rejectUnknownFlags(const QStringList& args, const QString& cmdName)
+struct OptionSpec
 {
-	for (const QString& tok : args)
+	const char* longOpt;
+	const char* shortOpt;
+	const char* argName; // nullptr or "" if boolean flag
+	const char* description;
+};
+
+struct CommandSpec
+{
+	const char* name;
+	const char* group;
+	const char* synopsis;
+	const char* summary;
+	std::vector<OptionSpec> options;
+	int maxPositional = -1; // -1 = unlimited
+	const char* extraNotes = nullptr;
+};
+
+int levenshteinDistance(const QString& a, const QString& b)
+{
+	const QString s = a.toLower();
+	const QString t = b.toLower();
+	const int m = s.size();
+	const int n = t.size();
+	if (m == 0) { return n; }
+	if (n == 0) { return m; }
+	std::vector<int> prev(static_cast<std::size_t>(n + 1));
+	std::vector<int> curr(static_cast<std::size_t>(n + 1));
+	for (int j = 0; j <= n; ++j) { prev[static_cast<std::size_t>(j)] = j; }
+	for (int i = 1; i <= m; ++i)
 	{
-		if (tok.startsWith(QStringLiteral("--"))
-			|| (tok.size() == 2 && tok[0] == QLatin1Char('-') && tok[1].isLetter()))
+		curr[0] = i;
+		for (int j = 1; j <= n; ++j)
 		{
-			QTextStream err(stderr);
-			err << "Error: unknown or incomplete option '" << tok << "' for '" << cmdName
-				<< "'. Run 'codepositor " << cmdName << " --help' for valid options.\n";
-			return false;
+			const int cost = (s[i - 1] == t[j - 1]) ? 0 : 1;
+			curr[static_cast<std::size_t>(j)] = std::min({
+				prev[static_cast<std::size_t>(j)] + 1,
+				curr[static_cast<std::size_t>(j - 1)] + 1,
+				prev[static_cast<std::size_t>(j - 1)] + cost
+			});
+		}
+		std::swap(prev, curr);
+	}
+	return prev[static_cast<std::size_t>(n)];
+}
+
+QString findClosestString(const QString& input, const std::set<QString>& candidates)
+{
+	const QString low = input.toLower();
+	if (low.isEmpty() || candidates.empty()) { return QString(); }
+
+	// 1. Exact case-insensitive match
+	for (const QString& c : candidates)
+	{
+		if (c.toLower() == low) { return c; }
+	}
+
+	// 2. Prefix match (prefer shortest candidate starting with input, if input len >= 2)
+	if (low.size() >= 2)
+	{
+		QString bestPrefix;
+		for (const QString& c : candidates)
+		{
+			if (c.toLower().startsWith(low))
+			{
+				if (bestPrefix.isEmpty() || c.size() < bestPrefix.size()) { bestPrefix = c; }
+			}
+		}
+		if (!bestPrefix.isEmpty()) { return bestPrefix; }
+	}
+
+	// 3. Levenshtein distance threshold
+	const int maxDist = std::max(2, static_cast<int>(low.size()) / 3 + 1);
+	int bestDist = maxDist + 1;
+	QString best;
+	for (const QString& c : candidates)
+	{
+		const int d = levenshteinDistance(low, c);
+		if (d < bestDist)
+		{
+			bestDist = d;
+			best = c;
 		}
 	}
+	return (bestDist <= maxDist) ? best : QString();
+}
+
+const std::vector<CommandSpec>& commandRegistry()
+{
+	static const std::vector<CommandSpec> registry = {
+		// === Project Commands ===
+		{"init", "Project Commands",
+			"codepositor init <dir> [--name <name>] [--template <name>]",
+			"Create a new YAML project directory",
+			{
+				{"--name", "-n", "<name>", "Project display name"},
+				{"--template", "-t", "<name>", "Project template (basic, electronic, hiphop, acoustic)"}
+			}, 1, nullptr},
+		{"open", "Project Commands",
+			"codepositor open [project-dir|project.yaml]",
+			"Launch codepositor-studio GUI on a project",
+			{}, -1, nullptr},
+		{"import", "Project Commands",
+			"codepositor import <project.mmp|mmpz> <target-dir>",
+			"Import a modern LMMS (1.2+) project into YAML",
+			{}, 2, nullptr},
+		{"import-midi", "Project Commands",
+			"codepositor import-midi <file.mid> --track <slug> [options...]",
+			"Import a Standard MIDI File into a YAML track clip",
+			{
+				{"--track", "-t", "<slug>", "Target track folder slug (required)"},
+				{"--project", "-p", "<dir>", "Project directory (default: cwd)"},
+				{"--clip", "-c", "<name>", "Output clip name"},
+				{"--midi-track", "", "<n>", "Select a specific 0-based MIDI track index"}
+			}, 1, nullptr},
+		{"validate", "Project Commands",
+			"codepositor validate [dir] [--file <path>] [--strict]",
+			"Validate YAML project, params, eldata, samples & mixer routing",
+			{
+				{"--file", "-f", "<path>", "Validate a single YAML file within the project"},
+				{"--strict", "", "", "Verify installed plugins, param keys, eldata, presets & mixer routing"}
+			}, 1, nullptr},
+		{"inspect", "Project Commands",
+			"codepositor inspect [dir]",
+			"Print compact project overview (BPM, tracks, mixer, assets)",
+			{}, 1, nullptr},
+		{"schema", "Project Commands",
+			"codepositor schema [project|track|clip|mixer|fx|preset]",
+			"Print concise YAML reference for Codepositor project files",
+			{}, 1, nullptr},
+
+		// === Assets, Theory & Sound Design ===
+		{"index", "Assets, Theory & Sound Design",
+			"codepositor index [--rebuild] [--project <dir>] [--factory-out <yaml>]",
+			"Build or refresh acoustic asset indexes (project/user/factory)",
+			{
+				{"--rebuild", "", "", "Force full re-index"},
+				{"--project", "-p", "<dir>", "Project directory (default: cwd)"},
+				{"--factory-out", "", "<yaml>", "Write precomputed factory index to path"}
+			}, 0, nullptr},
+		{"search-assets", "Assets, Theory & Sound Design",
+			"codepositor search-assets [query] [options...]",
+			"Search merged 3-tier asset index (project > user > factory)",
+			{
+				{"--query", "-q", "<text>", "Keyword search across name, path, and tags"},
+				{"--scope", "", "<project|user|factory>", "Restrict search tier"},
+				{"--kind", "-k", "<sample|preset>", "Filter asset kind"},
+				{"--category", "-c", "<cat>", "Filter folder category (e.g. drums, basses)"},
+				{"--bright", "", "<dark|warm|bright>", "Spectral brightness filter"},
+				{"--sub-min", "", "<0..1>", "Minimum sub+bass energy ratio"},
+				{"--decay-max", "", "<ms>", "Maximum decay duration in ms"},
+				{"--tonal", "", "", "Filter tonal/harmonic assets"},
+				{"--noisy", "", "", "Filter noisy/percussive assets"},
+				{"--include-unavailable", "", "", "Include presets for plugins not compiled in this build"},
+				{"--limit", "-l", "<n>", "Maximum results (default: 25)"},
+				{"--project", "-p", "<dir>", "Project directory (default: cwd)"}
+			}, 1, nullptr},
+		{"list-instruments", "Assets, Theory & Sound Design",
+			"codepositor list-instruments [options...]",
+			"List installed instrument plugins",
+			{}, 0, nullptr},
+		{"list-effects", "Assets, Theory & Sound Design",
+			"codepositor list-effects [options...]",
+			"List installed audio effect plugins",
+			{}, 0, nullptr},
+		{"list-samples", "Assets, Theory & Sound Design",
+			"codepositor list-samples [options...]",
+			"List available audio samples",
+			{
+				{"--query", "-q", "<text>", "Substring search filter"},
+				{"--category", "-c", "<cat>", "Filter folder category"},
+				{"--limit", "-l", "<n>", "Maximum results (default: 50)"},
+				{"--project", "-p", "<dir>", "Project directory (default: cwd)"}
+			}, 0, nullptr},
+		{"list-targets", "Assets, Theory & Sound Design",
+			"codepositor list-targets [dir] [filter]",
+			"List canonical automatable semantic target paths with ranges & values",
+			{}, 2, nullptr},
+		{"describe-plugin", "Assets, Theory & Sound Design",
+			"codepositor describe-plugin <name> [name2 ...] [options...]",
+			"Inspect instrument/effect params, controls & ready-to-paste YAML snippet",
+			{
+				{"--full", "", "", "Expand large base64/binary default parameters"},
+				{"--yaml-snippet", "", "", "Print ready-to-paste YAML block for track.yaml or fx_chain"},
+				{"--minimal", "", "", "With --yaml-snippet, limit to top 16 prioritized controls"},
+				{"--all", "", "", "With --yaml-snippet, include tempo-sync bookkeeping keys"}
+			}, -1, nullptr},
+		{"theory", "Assets, Theory & Sound Design",
+			"codepositor theory <scale|chord|progression> \"<expr>\" [options...]",
+			"Compute scales, jazz/altered chords & voice-led progressions",
+			{
+				{"--octave", "-o", "<N|N-M>", "Octave or octave range (e.g. 3-5 or 4)"},
+				{"--inversion", "-i", "<N>", "Chord inversion index (0 = root position)"},
+				{"--range", "-r", "<LOW-HIGH>", "Voice-leading range (default: C3-G4)"},
+				{"--voice-lead", "", "", "Enable smooth voice-leading (default for progression)"},
+				{"--no-voice-lead", "", "", "Disable voice-leading and return root-position chords"}
+			}, -1, nullptr},
+		{"groove", "Assets, Theory & Sound Design",
+			"codepositor groove <clip.yaml> [options...]",
+			"Apply swing and deterministic timing/velocity humanization to a MIDI clip",
+			{
+				{"--swing", "", "<0.50..0.75>", "Swing ratio (default: 0.50)"},
+				{"--grid", "", "<dur>", "Swing subdivision grid (default: 1/8)"},
+				{"--humanize-timing", "", "<ms>", "Deterministic timing jitter (+/- ms)"},
+				{"--humanize-vel", "", "<n>", "Deterministic velocity jitter (+/- vel)"},
+				{"--bpm", "", "<N>", "Tempo for ms->ticks conversion (auto-detected from project.yaml)"},
+				{"--seed", "", "<N>", "PRNG seed (default: 42)"}
+			}, 1, nullptr},
+		{"pattern", "Assets, Theory & Sound Design",
+			"codepositor pattern <type> [options...]",
+			"Generate GUI-compatible MIDI clip YAML for repetitive patterns",
+			{
+				{"--chords", "", "\"<C1 C2 ...>\"", "Space-separated chords (voice-led automatically)"},
+				{"--note", "", "<pitch>", "Note for drum/pedal patterns (default: C4 drums, C2 bass)"},
+				{"--bars", "", "<N>", "Total length in bars (default: chord count or 4)"},
+				{"--bars-per-chord", "", "<N>", "Bars per chord (default: evenly spread)"},
+				{"--rate", "", "<dur>", "Step duration (e.g. 1/16, 1/8, 1/4, 1b)"},
+				{"--direction", "-d", "<dir>", "Arp order: up | down | updown | random"},
+				{"--octave", "", "<N>", "Base octave (default: 2 bass, 4 arp/chords)"},
+				{"--range", "", "<LOW-HIGH>", "Voice-leading range (default: C3-G4)"},
+				{"--vel", "", "<1..200>", "Base velocity (default: 95)"},
+				{"--accent", "", "<1..200>", "Accent velocity (default: vel + 15)"},
+				{"--gate", "", "<0.1..1.0>", "Note gate ratio of step (default: 0.85)"},
+				{"--swing", "", "<0.5..0.75>", "Optional baked swing ratio (default: 0.50)"},
+				{"--position", "", "<pos>", "Clip start position (default: \"1:1\")"},
+				{"--name", "", "<title>", "Clip name"},
+				{"--seed", "", "<N>", "PRNG seed (default: 42)"},
+				{"--output", "-o", "<file>", "Write clip YAML to file (stdout if omitted)"}
+			}, 1,
+			"Types: rolling-bass, arp, chords, four-on-the-floor, backbeat, hats-16th"},
+		{"preset", "Assets, Theory & Sound Design",
+			"codepositor preset <save|install> ... [options...]",
+			"Save track patches as reusable .preset.yaml or install globally",
+			{
+				{"--project", "-p", "<dir>", "Project directory (default: cwd)"},
+				{"--global", "-g", "", "Save directly to global user preset library"}
+			}, 3,
+			"Subcommands:\n  preset save <track-slug> <preset-name> [--project <dir>] [--global]\n  preset install <file.preset.yaml>"},
+		{"synth", "Assets, Theory & Sound Design",
+			"codepositor synth \"<expr>\" -o <out.wav> [options...]",
+			"Render mathematical / floatbeat / bytebeat expression to stereo WAV",
+			{
+				{"--output", "-o", "<out.wav>", "Output WAV file path (required)"},
+				{"--expr-r", "", "\"<expr>\"", "Independent right-channel expression"},
+				{"--duration", "-d", "<sec>", "Duration in seconds (default: 1.0)"},
+				{"--samplerate", "-s", "<hz>", "Sample rate (default: 44100)"},
+				{"--freq", "-f", "<hz>", "Base frequency variable 'f' (default: 220)"},
+				{"--lowpass", "", "<hz>", "Post-process 2-pole Butterworth low-pass filter"},
+				{"--highpass", "", "<hz>", "Post-process 2-pole Butterworth high-pass filter"},
+				{"--fade-in", "", "<sec>", "Cosine fade-in duration"},
+				{"--fade-out", "", "<sec>", "Cosine fade-out duration"},
+				{"--fade-loop", "", "<sec>", "Seamless crossfade loop overlap duration"},
+				{"--bytebeat", "", "", "Wrap integer output 0..255 -> -1..+1"},
+				{"--no-normalize", "", "", "Keep raw amplitude (clamped to [-1, 1])"}
+			}, 1,
+			"Built-ins: t, i, sr, dur, f, pi, tau, sin, cos, tanh, exp, abs, clamp, sinew, saww,\n"
+			"           squarew, trianglew, env(att,dec), noise(), pink(), lp(x,hz,q), hp(x,hz,q), bp(x,hz,q)"},
+
+		// === Build & Audio Verification ===
+		{"render", "Build & Audio Verification",
+			"codepositor render [dir] -o <out> [options...]",
+			"Export full mix, partial bar slices, or parallel uniform-length stems",
+			{
+				{"--output", "-o", "<path>", "Output file (or directory when --stems is set)"},
+				{"--bars", "", "<START-END>", "1-based inclusive bar slice (e.g. 5-8)"},
+				{"--preroll", "", "<bars>", "Preroll bars before --bars start (e.g. 1b), trimmed from WAV"},
+				{"--tracks", "", "<slug1,slug2>", "Render only matching track slugs/names (preserves automations)"},
+				{"--stems", "", "", "Export one file per track named <slug>.<ext>"},
+				{"--uniform-length", "", "", "Align all stems to full project length (default with --stems)"},
+				{"--no-uniform-length", "", "", "Stop each stem after its own last clip"},
+				{"--jobs", "-j", "<n>", "Parallel worker processes for --stems (default: auto; 1 = sequential)"},
+				{"--audio-format", "-f", "<ext>", "Override audio format (wav, flac, ogg, mp3)"},
+				{"--samplerate", "-s", "<hz>", "Sample rate (default: 44100)"},
+				{"--bitrate", "-b", "<kbps>", "Bitrate for compressed formats (default: 192)"},
+				{"--float", "-a", "", "32-bit float WAV depth"}
+			}, 1, nullptr},
+		{"mix-report", "Build & Audio Verification",
+			"codepositor mix-report [dir] [options...]",
+			"Render & analyze master + every track stem in parallel in one call",
+			{
+				{"--bars", "", "<START-END>", "1-based inclusive bar slice (e.g. 5-8)"},
+				{"--preroll", "", "<bars>", "Preroll bars before --bars start (e.g. 1b)"},
+				{"--jobs", "-j", "<n>", "Parallel worker processes (default: auto; 1 = sequential)"}
+			}, 1, nullptr},
+		{"analyze", "Build & Audio Verification",
+			"codepositor analyze <audio|dir> [options...]",
+			"Analyze loudness, 7-band EQ, stereo image, dynamics & section arc",
+			{
+				{"--from", "", "<T>", "Start time (seconds, MM:SS, or bar:beat with --bpm)"},
+				{"--to", "", "<T>", "End time"},
+				{"--bpm", "", "<N>", "Tempo for bar-based ranges (auto-detected if project.yaml is present)"},
+				{"--sections", "", "<R1,R2,...>", "Comma-separated start-end ranges (e.g. 0-9.4,9.4-28.2)"},
+				{"--bars-grid", "", "<dur>", "Slice entire audio into equal bar windows (e.g. 4b)"}
+			}, 1, nullptr},
+		{"analyze-ref", "Build & Audio Verification",
+			"codepositor analyze-ref <audio> [options...]",
+			"Extract BPM, key, rhythm hits, melody/chords & FX profile from reference audio",
+			{
+				{"--role", "-r", "<role>", "Focus role: auto | melody | bass | drums | chords"},
+				{"--from", "", "<T>", "Start time"},
+				{"--to", "", "<T>", "End time"},
+				{"--bpm", "", "<N>", "Optional BPM override"},
+				{"--summary", "", "", "Compact summary only (omit raw per-hit/per-note event lists)"},
+				{"--max-events", "", "<n>", "Cap extracted_notes / drum_hits output (default: 64)"},
+				{"--full", "", "", "Emit all extracted events without truncation"}
+			}, 1, nullptr},
+		{"match-assets", "Build & Audio Verification",
+			"codepositor match-assets <audio> [options...]",
+			"Find closest presets/samples in the 3-tier index by timbre similarity",
+			{
+				{"--kind", "-k", "<sample|preset>", "Filter asset kind"},
+				{"--category", "-c", "<cat>", "Filter folder category"},
+				{"--top", "-n", "<N>", "Number of top matches to return (default: 10)"},
+				{"--from", "", "<T>", "Start time in reference audio"},
+				{"--to", "", "<T>", "End time in reference audio"},
+				{"--bpm", "", "<N>", "Tempo for bar:beat time ranges"},
+				{"--project", "-p", "<dir>", "Project directory (default: cwd)"}
+			}, 1, nullptr},
+		{"compare", "Build & Audio Verification",
+			"codepositor compare <candidate.wav> <reference.wav> [options...]",
+			"Diff loudness, 7-band EQ, stereo, reverb tail & dynamics (candidate - reference)",
+			{
+				{"--from", "", "<T>", "Candidate start time"},
+				{"--to", "", "<T>", "Candidate end time"},
+				{"--ref-from", "", "<T>", "Reference start time (defaults to --from)"},
+				{"--ref-to", "", "<T>", "Reference end time (defaults to --to)"},
+				{"--bpm", "", "<N>", "Tempo for bar:beat time ranges"}
+			}, 2, nullptr}
+	};
+	return registry;
+}
+
+const CommandSpec* findCommandSpec(const QString& cmdName)
+{
+	const QString low = cmdName.trimmed().toLower();
+	for (const auto& spec : commandRegistry())
+	{
+		if (low == QLatin1String(spec.name)) { return &spec; }
+	}
+	return nullptr;
+}
+
+QString formatOptionLabel(const OptionSpec& opt)
+{
+	QString lbl;
+	if (opt.shortOpt && opt.shortOpt[0] != '\0')
+	{
+		lbl = QStringLiteral("%1, %2").arg(QLatin1String(opt.shortOpt), QLatin1String(opt.longOpt));
+	}
+	else
+	{
+		lbl = QLatin1String(opt.longOpt);
+	}
+	if (opt.argName && opt.argName[0] != '\0')
+	{
+		lbl += QLatin1Char(' ') + QLatin1String(opt.argName);
+	}
+	return lbl;
+}
+
+QString renderCommandSpecHelp(const CommandSpec& spec)
+{
+	QString out;
+	QTextStream ts(&out);
+	ts << "Usage: " << spec.synopsis << "\n";
+	if (spec.summary && spec.summary[0] != '\0')
+	{
+		ts << spec.summary << "\n";
+	}
+	if (!spec.options.empty())
+	{
+		ts << "\nOptions:\n";
+		int pad = 22;
+		for (const auto& opt : spec.options)
+		{
+			pad = std::max(pad, static_cast<int>(formatOptionLabel(opt).size()) + 2);
+		}
+		for (const auto& opt : spec.options)
+		{
+			const QString lbl = formatOptionLabel(opt);
+			ts << "  " << lbl << QString(std::max(2, pad - static_cast<int>(lbl.size())), QLatin1Char(' '))
+			   << opt.description << "\n";
+		}
+	}
+	if (spec.extraNotes && spec.extraNotes[0] != '\0')
+	{
+		ts << "\n" << spec.extraNotes << "\n";
+	}
+	return out;
+}
+
+bool printCommandHelp(const QString& cmdName)
+{
+	const QString txt = CodepositorCli::formatCommandHelp(cmdName);
+	if (txt.isEmpty()) { return false; }
+	QTextStream out(stdout);
+	out << txt;
 	return true;
+}
+
+void normalizeEqualsFlags(QStringList& args)
+{
+	QStringList out;
+	out.reserve(args.size());
+	bool pastDoubleDash = false;
+	for (const QString& tok : args)
+	{
+		if (!pastDoubleDash && tok == QStringLiteral("--"))
+		{
+			pastDoubleDash = true;
+			out.append(tok);
+			continue;
+		}
+		if (!pastDoubleDash && tok.startsWith(QStringLiteral("--")))
+		{
+			const int eq = tok.indexOf(QLatin1Char('='));
+			if (eq > 2)
+			{
+				out.append(tok.left(eq));
+				out.append(tok.mid(eq + 1));
+				continue;
+			}
+		}
+		out.append(tok);
+	}
+	args = out;
+}
+
+bool isNumericLiteral(const QString& tok)
+{
+	bool ok = false;
+	tok.toDouble(&ok);
+	return ok;
+}
+
+bool validateCliArgs(const QStringList& args, const QString& cmdName)
+{
+	const CommandSpec* spec = findCommandSpec(cmdName);
+	std::set<QString> knownOpts = {
+		QStringLiteral("--format"), QStringLiteral("--json"),
+		QStringLiteral("--verbose"), QStringLiteral("--help"), QStringLiteral("-h")
+	};
+	std::set<QString> valueOpts = {QStringLiteral("--format")};
+	if (spec)
+	{
+		for (const auto& opt : spec->options)
+		{
+			if (opt.longOpt && opt.longOpt[0] != '\0')
+			{
+				knownOpts.insert(QLatin1String(opt.longOpt));
+				if (opt.argName && opt.argName[0] != '\0') { valueOpts.insert(QLatin1String(opt.longOpt)); }
+			}
+			if (opt.shortOpt && opt.shortOpt[0] != '\0')
+			{
+				knownOpts.insert(QLatin1String(opt.shortOpt));
+				if (opt.argName && opt.argName[0] != '\0') { valueOpts.insert(QLatin1String(opt.shortOpt)); }
+			}
+		}
+	}
+
+	QStringList errors;
+	QStringList positionals;
+	for (const QString& tok : args)
+	{
+		if (tok.startsWith(QLatin1Char('-')) && tok.size() > 1 && !isNumericLiteral(tok))
+		{
+			if (valueOpts.count(tok) > 0)
+			{
+				errors.append(QStringLiteral("Error: option '%1' for '%2' requires a value.")
+					.arg(tok, cmdName));
+			}
+			else
+			{
+				const QString hint = findClosestString(tok, knownOpts);
+				QString msg = QStringLiteral("Error: unknown option '%1' for '%2'").arg(tok, cmdName);
+				if (!hint.isEmpty()) { msg += QStringLiteral(" (did you mean '%1'?)").arg(hint); }
+				msg += QStringLiteral(". Run 'codepositor %1 --help' for valid options.").arg(cmdName);
+				errors.append(msg);
+			}
+		}
+		else
+		{
+			positionals.append(tok);
+		}
+	}
+
+	if (spec && spec->maxPositional >= 0 && positionals.size() > spec->maxPositional)
+	{
+		const QStringList extras = positionals.mid(spec->maxPositional);
+		errors.append(QStringLiteral("Error: unexpected extra argument(s) for '%1': %2. Run 'codepositor %1 --help' for usage.")
+			.arg(cmdName, extras.join(QStringLiteral(", "))));
+	}
+
+	if (!errors.isEmpty())
+	{
+		QTextStream err(stderr);
+		for (const QString& e : errors) { err << e << "\n"; }
+		return false;
+	}
+	return true;
+}
+
+bool rejectUnknownFlags(const QStringList& args, const QString& cmdName)
+{
+	return validateCliArgs(args, cmdName);
 }
 
 //! Walk up parent directories from a file/dir to read project.yaml's `bpm:` if present
@@ -1376,47 +1868,86 @@ void CodepositorCli::printVersion(const char* executableName)
 		executableName);
 }
 
+QString CodepositorCli::formatGlobalHelp()
+{
+	QString out;
+	QTextStream ts(&out);
+	ts << "Codepositor " << LMMS_VERSION << " - Code-first music production CLI\n"
+	   << "Copyright (c) " << LMMS_PROJECT_COPYRIGHT << "\n\n"
+	   << "Usage: codepositor <command> [options...]\n\n";
+
+	QString currentGroup;
+	for (const auto& spec : commandRegistry())
+	{
+		const QString grp = QLatin1String(spec.group);
+		if (grp != currentGroup)
+		{
+			if (!currentGroup.isEmpty()) { ts << "\n"; }
+			ts << grp << ":\n";
+			currentGroup = grp;
+		}
+		// Strip leading "codepositor " from synopsis for compact table alignment
+		QString sig = QLatin1String(spec.synopsis);
+		if (sig.startsWith(QStringLiteral("codepositor "))) { sig.remove(0, 12); }
+		if (sig.size() > 36)
+		{
+			ts << "  " << sig << "\n"
+			   << QString(39, QLatin1Char(' ')) << spec.summary << "\n";
+		}
+		else
+		{
+			ts << "  " << sig << QString(std::max(2, 37 - static_cast<int>(sig.size())), QLatin1Char(' '))
+			   << spec.summary << "\n";
+		}
+	}
+
+	ts << "\nGlobal Options:\n"
+	   << "  --format <yaml|json>                 Output format (default: yaml)\n"
+	   << "  --json                               Shorthand for --format json\n"
+	   << "  --verbose                            Print internal LMMS/Qt/LV2/PERFLOG logs to stderr\n"
+	   << "  -h, --help                           Show this help message and exit\n"
+	   << "  --help-all, help --all               Show full help for all commands and options\n"
+	   << "  -v, --version                        Show version information and exit\n";
+	return out;
+}
+
+QString CodepositorCli::formatCommandHelp(const QString& cmdName)
+{
+	const CommandSpec* spec = findCommandSpec(cmdName);
+	if (!spec) { return QString(); }
+	return renderCommandSpecHelp(*spec);
+}
+
+QString CodepositorCli::formatAllHelp()
+{
+	QString out;
+	QTextStream ts(&out);
+	ts << "Codepositor " << LMMS_VERSION << " — Full CLI Reference\n\n";
+	QString currentGroup;
+	for (const auto& spec : commandRegistry())
+	{
+		const QString grp = QLatin1String(spec.group);
+		if (grp != currentGroup)
+		{
+			ts << "## " << grp << "\n\n";
+			currentGroup = grp;
+		}
+		ts << "### `" << spec.name << "`\n" << renderCommandSpecHelp(spec) << "\n";
+	}
+	ts << "## Global Options\n"
+	   << "  --format <yaml|json>    Output format (default: yaml)\n"
+	   << "  --json                  Shorthand for --format json\n"
+	   << "  --verbose               Print internal LMMS/Qt/LV2/PERFLOG logs to stderr\n"
+	   << "  -h, --help              Show help for a command\n"
+	   << "  --help-all, help --all  Show full help for all commands\n"
+	   << "  -v, --version           Show version information\n";
+	return out;
+}
+
 void CodepositorCli::printHelp()
 {
-	std::printf("Codepositor %s - Code-first music production CLI\n"
-		"Copyright (c) %s\n\n"
-		"Usage: codepositor <command> [options...]\n\n"
-		"Project Commands:\n"
-		"  init <dir> [--name <name>]           Create a new YAML project directory\n"
-		"  open [dir]                           Launch codepositor-studio on a project\n"
-		"  import <file.mmp|mmpz> <dir>         Import a modern LMMS (1.2+) project to YAML\n"
-		"  import-midi <file.mid> --track <id>  Import a MIDI file into a YAML track clip\n"
-		"  validate [dir] [--file P] [--strict] Validate YAML project, params, samples & routing\n"
-		"  inspect [dir]                        Print compact project overview\n"
-		"  schema [topic]                       Print YAML reference (project|track|clip|mixer|fx|preset)\n\n"
-		"Assets, Theory & Sound Design:\n"
-		"  index [--rebuild]                    Build/refresh user and project asset indexes\n"
-		"  search-assets [filters...]           Search 3-tier asset index (project/user/factory)\n"
-		"  list-instruments                     List installed instrument plugins\n"
-		"  list-effects                         List installed audio effect plugins\n"
-		"  list-samples [--query <text>]        List available audio samples\n"
-		"  list-targets [dir] [filter]          List automatable semantic target paths for clips\n"
-		"  describe-plugin <name> [options...]  Inspect instrument/effect params, controls & YAML snippet\n"
-		"  theory <scale|chord|progression> ... Compute scales, jazz chords & voice-led progressions\n"
-		"  groove <clip.yaml> [options...]      Apply swing & humanization to a MIDI clip YAML\n"
-		"  pattern <type> [options...]          Generate GUI-compatible MIDI clip YAML patterns\n"
-		"  preset <save|install> ...            Manage reusable .preset.yaml assets\n"
-		"  synth <expr> -o <out.wav> [...]      Render math/floatbeat/filtered expression to WAV\n\n"
-		"Build & Audio Verification:\n"
-		"  render [dir] -o <out> [options...]   Export mix, --stems, --bars, --preroll, --tracks\n"
-		"  mix-report [dir] [--bars A-B]        Render & analyze master + every track stem in one call\n"
-		"  analyze <audio|dir> [options...]     Analyze loudness, EQ bands, stereo & dynamics\n"
-		"  analyze-ref <audio> [options...]     Extract BPM, rhythm, melody/chords & FX profile\n"
-		"  match-assets <audio> [options...]    Find closest presets/samples by timbre\n"
-		"  compare <a.wav> <b.wav> [options...] Diff EQ, stereo, reverb tail & dynamics\n\n"
-		"Global Options:\n"
-		"  --format <yaml|json>                 Output format (default: yaml)\n"
-		"  --json                               Shorthand for --format json\n"
-		"  --verbose                            Print internal LMMS/Qt/LV2/PERFLOG logs to stderr\n"
-		"  -h, --help                           Show this help message and exit\n"
-		"  -v, --version                        Show version information and exit\n",
-		LMMS_VERSION,
-		LMMS_PROJECT_COPYRIGHT);
+	QTextStream out(stdout);
+	out << formatGlobalHelp();
 }
 
 int CodepositorCli::run(int argc, char** argv)
@@ -1447,9 +1978,29 @@ int CodepositorCli::run(int argc, char** argv)
 
 	const QString cmd = rawTokens.first();
 	QStringList args = rawTokens.mid(1);
+	normalizeEqualsFlags(args);
 
+	if (cmd == QStringLiteral("--help-all"))
+	{
+		QTextStream out(stdout);
+		out << formatAllHelp();
+		return EXIT_SUCCESS;
+	}
 	if (cmd == QStringLiteral("-h") || cmd == QStringLiteral("--help") || cmd == QStringLiteral("help"))
 	{
+		if (takeFlag(args, QStringLiteral("--all")))
+		{
+			QTextStream out(stdout);
+			out << formatAllHelp();
+			return EXIT_SUCCESS;
+		}
+		if (!args.isEmpty())
+		{
+			if (printCommandHelp(args.first())) { return EXIT_SUCCESS; }
+			QTextStream err(stderr);
+			err << "Error: unknown command '" << args.first() << "' for 'help'. Run 'codepositor --help' for valid commands.\n";
+			return EXIT_FAILURE;
+		}
 		printHelp();
 		return EXIT_SUCCESS;
 	}
@@ -1485,8 +2036,13 @@ int CodepositorCli::run(int argc, char** argv)
 	if (cmd == QStringLiteral("match-assets")) { return cmdMatchAssets(args); }
 	if (cmd == QStringLiteral("compare")) { return cmdCompare(args); }
 
+	std::set<QString> cmdNames;
+	for (const auto& spec : commandRegistry()) { cmdNames.insert(QLatin1String(spec.name)); }
+	const QString hint = findClosestString(cmd, cmdNames);
 	QTextStream err(stderr);
-	err << "Error: unknown command '" << cmd << "'. Run 'codepositor --help' for usage.\n";
+	err << "Error: unknown command '" << cmd << "'";
+	if (!hint.isEmpty()) { err << " (did you mean '" << hint << "'?)"; }
+	err << ". Run 'codepositor --help' for usage.\n";
 	return EXIT_FAILURE;
 }
 
@@ -1495,9 +2051,7 @@ int CodepositorCli::cmdOpen(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor open [project-dir|project.yaml]\n"
-			<< "Launch codepositor-studio GUI on the specified project.\n";
+		printCommandHelp(QStringLiteral("open"));
 		return EXIT_SUCCESS;
 	}
 
@@ -1518,8 +2072,7 @@ int CodepositorCli::cmdInit(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor init <dir> [--name <project-name>] [--template <name>]\n";
+		printCommandHelp(QStringLiteral("init"));
 		return EXIT_SUCCESS;
 	}
 
@@ -1531,10 +2084,11 @@ int CodepositorCli::cmdInit(const QStringList& rawArgs)
 	if (args.isEmpty())
 	{
 		QTextStream err(stderr);
-		err << "Usage: codepositor init <dir> [--name <project-name>] [--template <name>]\n";
+		err << formatCommandHelp(QStringLiteral("init"));
 		return EXIT_FAILURE;
 	}
 
+	ConfigManager::inst()->loadConfigFile();
 	const QString targetDir = QDir(args.first()).absolutePath();
 	QString errorMsg;
 	if (!ProjectYamlFormat::scaffoldProject(targetDir, name, tmpl, &errorMsg))
@@ -1557,8 +2111,7 @@ int CodepositorCli::cmdImport(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor import <project.mmp|mmpz> <target-dir>\n";
+		printCommandHelp(QStringLiteral("import"));
 		return EXIT_SUCCESS;
 	}
 
@@ -1567,10 +2120,11 @@ int CodepositorCli::cmdImport(const QStringList& rawArgs)
 	if (args.size() < 2)
 	{
 		QTextStream err(stderr);
-		err << "Usage: codepositor import <project.mmp|mmpz> <target-dir>\n";
+		err << formatCommandHelp(QStringLiteral("import"));
 		return EXIT_FAILURE;
 	}
 
+	ConfigManager::inst()->loadConfigFile();
 	const QString inFile = args[0];
 	const QString targetDir = QDir(args[1]).absolutePath();
 	QString errorMsg;
@@ -1594,8 +2148,7 @@ int CodepositorCli::cmdImportMidi(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor import-midi <file.mid> --track <track-slug> [--project <dir>] [--clip <name>] [--midi-track <n>]\n";
+		printCommandHelp(QStringLiteral("import-midi"));
 		return EXIT_SUCCESS;
 	}
 
@@ -1651,10 +2204,7 @@ int CodepositorCli::cmdValidate(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor validate [dir] [--file <path>] [--strict]\n"
-			<< "  --file <path>   Validate a single YAML file within the project\n"
-			<< "  --strict        Verify installed plugins, plugin parameter keys, effect control tags & mixer routing\n";
+		printCommandHelp(QStringLiteral("validate"));
 		return EXIT_SUCCESS;
 	}
 
@@ -1694,8 +2244,7 @@ int CodepositorCli::cmdInspect(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor inspect [project-dir]\n";
+		printCommandHelp(QStringLiteral("inspect"));
 		return EXIT_SUCCESS;
 	}
 
@@ -1779,9 +2328,7 @@ int CodepositorCli::cmdSchema(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor schema [project|track|clip|mixer|fx|preset]\n"
-			<< "Print a concise YAML schema reference for Codepositor project files.\n";
+		printCommandHelp(QStringLiteral("schema"));
 		return EXIT_SUCCESS;
 	}
 
@@ -1964,11 +2511,7 @@ int CodepositorCli::cmdTheory(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage:\n"
-			<< "  codepositor theory scale \"<root> <scale>\" [--octave 3-5]\n"
-			<< "  codepositor theory chord \"<symbol>\" [--octave 4] [--inversion 0]\n"
-			<< "  codepositor theory progression \"<chords>\" [--voice-lead] [--range C3-G4]\n";
+		printCommandHelp(QStringLiteral("theory"));
 		return EXIT_SUCCESS;
 	}
 
@@ -2133,10 +2676,7 @@ int CodepositorCli::cmdGroove(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor groove <clip.yaml> [--swing 0.62] [--grid 1/8] "
-			<< "[--humanize-timing 8] [--humanize-vel 6] [--bpm 120] [--seed 42]\n"
-			<< "Apply swing and deterministic timing/velocity humanization directly to a MIDI clip YAML file.\n";
+		printCommandHelp(QStringLiteral("groove"));
 		return EXIT_SUCCESS;
 	}
 
@@ -2190,33 +2730,7 @@ int CodepositorCli::cmdPattern(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor pattern <type> [options...]\n"
-			<< "Generate standard, GUI-compatible MIDI clip YAML for repetitive electronic/band patterns.\n\n"
-			<< "Types:\n"
-			<< "  rolling-bass       Root-note driving bassline across chords (default rate: 1/16)\n"
-			<< "  arp                Arpeggiated chord pattern (default rate: 1/16)\n"
-			<< "  chords             Sustained or rhythmic voice-led chord progression\n"
-			<< "  four-on-the-floor  Quarter-note kick pattern on beats 1, 2, 3, 4\n"
-			<< "  backbeat           Snare/clap hits on beats 2 and 4\n"
-			<< "  hats-16th          16th-note (or --rate) hi-hat groove with accents\n\n"
-			<< "Options:\n"
-			<< "  --chords \"<C1 C2 ...>\"  Space-separated chords (e.g. \"Cm9 Abmaj7 Fm9 Gm7\")\n"
-			<< "  --note <pitch>          Note for drum/pedal patterns (default: C4 drums, C2 bass)\n"
-			<< "  --bars <N>              Total length in bars (default: chord count or 4)\n"
-			<< "  --bars-per-chord <N>    Bars per chord (default: evenly spread across --bars)\n"
-			<< "  --rate <dur>            Step duration (e.g. 1/16, 1/8, 1/4, 1b)\n"
-			<< "  --direction <dir>       Arp order: up | down | updown | random (default: up)\n"
-			<< "  --octave <N>            Base octave (default: 2 bass, 4 arp/chords)\n"
-			<< "  --range <LOW-HIGH>      Voice-leading range (default: C3-G4)\n"
-			<< "  --vel <1..200>          Base velocity (default: 95)\n"
-			<< "  --accent <1..200>       Accent velocity (default: vel + 15)\n"
-			<< "  --gate <0.1..1.0>       Note gate ratio of step (default: 0.85)\n"
-			<< "  --swing <0.5..0.75>     Optional baked swing ratio (default: 0.50)\n"
-			<< "  --position <pos>        Clip start position (default: \"1:1\")\n"
-			<< "  --name <title>          Clip name\n"
-			<< "  --seed <N>              PRNG seed for --direction random (default: 42)\n"
-			<< "  -o, --output <file>     Write clip YAML to file (prints to stdout if omitted)\n";
+		printCommandHelp(QStringLiteral("pattern"));
 		return EXIT_SUCCESS;
 	}
 
@@ -2529,10 +3043,7 @@ int CodepositorCli::cmdPreset(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage:\n"
-			<< "  codepositor preset save <track-slug> <preset-name> [--project <dir>] [--global]\n"
-			<< "  codepositor preset install <file.preset.yaml>\n";
+		printCommandHelp(QStringLiteral("preset"));
 		return EXIT_SUCCESS;
 	}
 
@@ -2609,8 +3120,7 @@ int CodepositorCli::cmdListPlugins(const QString& kind, const QStringList& rawAr
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor list-" << kind << "s [--json]\n";
+		printCommandHelp(QStringLiteral("list-") + kind + QStringLiteral("s"));
 		return EXIT_SUCCESS;
 	}
 
@@ -2654,8 +3164,7 @@ int CodepositorCli::cmdListSamples(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor list-samples [--query <text>] [--category <cat>] [--limit 50] [--project <dir>]\n";
+		printCommandHelp(QStringLiteral("list-samples"));
 		return EXIT_SUCCESS;
 	}
 
@@ -2686,9 +3195,7 @@ int CodepositorCli::cmdListTargets(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor list-targets [project-dir] [track-slug|mixer-index|project]\n"
-			<< "List canonical automatable target paths (for automation clip `targets:`) with ranges and current values.\n";
+		printCommandHelp(QStringLiteral("list-targets"));
 		return EXIT_SUCCESS;
 	}
 
@@ -2774,12 +3281,7 @@ int CodepositorCli::cmdDescribePlugin(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor describe-plugin <plugin-name> [plugin2 ...] [--full] [--yaml-snippet] [--minimal|--all]\n"
-			<< "  --full          Expand large base64/binary default parameters\n"
-			<< "  --yaml-snippet  Print a ready-to-paste YAML block for track.yaml or fx_chain\n"
-			<< "  --minimal       With --yaml-snippet, limit to top 16 prioritized controls\n"
-			<< "  --all           With --yaml-snippet, include tempo-sync bookkeeping keys (*_numerator/_denominator/_syncmode)\n";
+		printCommandHelp(QStringLiteral("describe-plugin"));
 		return EXIT_SUCCESS;
 	}
 
@@ -3015,22 +3517,7 @@ int CodepositorCli::cmdSynth(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor synth \"<expr>\" -o <out.wav> [options...]\n"
-			<< "Options:\n"
-			<< "  --expr-r \"<expr>\"     Right channel expression for stereo synthesis\n"
-			<< "  -d, --duration <sec>  Duration in seconds (default: 1.0)\n"
-			<< "  -s, --samplerate <hz> Sample rate (default: 44100)\n"
-			<< "  -f, --freq <hz>       Base frequency variable 'f' (default: 220)\n"
-			<< "  --lowpass <hz>        Post-process 2-pole Butterworth low-pass filter\n"
-			<< "  --highpass <hz>       Post-process 2-pole Butterworth high-pass filter\n"
-			<< "  --fade-in <sec>       Cosine fade-in duration\n"
-			<< "  --fade-out <sec>      Cosine fade-out duration\n"
-			<< "  --fade-loop <sec>     Seamless crossfade loop overlap duration\n"
-			<< "  --bytebeat            Wrap integer output 0..255 -> -1..+1\n"
-			<< "  --no-normalize        Keep raw amplitude (clamped to [-1, 1])\n"
-			<< "Built-ins: t, i, sr, dur, f, pi, tau, sin, cos, tanh, exp, abs, clamp, sinew, saww,\n"
-			<< "           squarew, trianglew, env(att,dec), noise(), pink(), lp(x,hz,q), hp(x,hz,q), bp(x,hz,q)\n";
+		printCommandHelp(QStringLiteral("synth"));
 		return EXIT_SUCCESS;
 	}
 
@@ -3093,8 +3580,7 @@ int CodepositorCli::cmdIndex(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor index [--rebuild] [--project <dir>] [--factory-out <yaml>]\n";
+		printCommandHelp(QStringLiteral("index"));
 		return EXIT_SUCCESS;
 	}
 
@@ -3148,20 +3634,7 @@ int CodepositorCli::cmdSearchAssets(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor search-assets [query] [options...]\n"
-			<< "Options:\n"
-			<< "  -q, --query <text>       Keyword search across name, path, and tags\n"
-			<< "  --scope <project|user|factory>\n"
-			<< "  -k, --kind <sample|preset>\n"
-			<< "  -c, --category <cat>\n"
-			<< "  --bright <dark|warm|bright>\n"
-			<< "  --sub-min <0..1>         Minimum sub+bass energy ratio\n"
-			<< "  --decay-max <ms>         Maximum decay time in ms\n"
-			<< "  --tonal / --noisy        Filter by harmonicity\n"
-			<< "  --include-unavailable    Include presets for plugins not compiled in this build\n"
-			<< "  -l, --limit <n>          Maximum results (default: 25)\n"
-			<< "  -p, --project <dir>      Project directory (default: current working directory)\n";
+		printCommandHelp(QStringLiteral("search-assets"));
 		return EXIT_SUCCESS;
 	}
 
@@ -3203,21 +3676,7 @@ int CodepositorCli::cmdRender(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor render [project-dir] -o <out.wav|mp3|flac|ogg|stems-dir> [options...]\n"
-			<< "Options:\n"
-			<< "  -o, --output <path>        Output file (or directory when --stems is set)\n"
-			<< "  --bars <START-END>         1-based inclusive bar slice (e.g. 5-8)\n"
-			<< "  --preroll <bars>           Preroll bars before --bars start (e.g. 1b), trimmed from WAV\n"
-			<< "  --tracks <slug1,slug2>     Render only matching track slugs (or names)\n"
-			<< "  --stems                    Export one file per track named <slug>.<ext>\n"
-			<< "  --uniform-length           Align all stems to full project length (default with --stems)\n"
-			<< "  --no-uniform-length        Stop each stem after its own last clip\n"
-			<< "  -j, --jobs <n>             Parallel worker processes for --stems (default: auto; 1 = sequential)\n"
-			<< "  -f, --audio-format <ext>   Override audio format (wav, flac, ogg, mp3)\n"
-			<< "  -s, --samplerate <hz>      Sample rate (default: 44100)\n"
-			<< "  -b, --bitrate <kbps>       Bitrate for compressed formats (default: 192)\n"
-			<< "  -a, --float                32-bit float WAV depth\n";
+		printCommandHelp(QStringLiteral("render"));
 		return EXIT_SUCCESS;
 	}
 
@@ -3313,9 +3772,7 @@ int CodepositorCli::cmdMixReport(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor mix-report [project-dir] [--bars START-END] [--preroll 1b] [--jobs N]\n"
-			<< "Render master mix and every track stem in parallel and report loudness, peaks, clipping, EQ centroid & stereo width.\n";
+		printCommandHelp(QStringLiteral("mix-report"));
 		return EXIT_SUCCESS;
 	}
 
@@ -3414,14 +3871,7 @@ int CodepositorCli::cmdAnalyze(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor analyze <audio-file|project-dir> [options...]\n"
-			<< "Options:\n"
-			<< "  --from T             Start time (seconds, MM:SS, or bar:beat with --bpm)\n"
-			<< "  --to T               End time\n"
-			<< "  --bpm N              Tempo for bar-based ranges (auto-detected if project.yaml is present)\n"
-			<< "  --sections R1,R2,... Comma-separated start-end ranges (e.g. 0-9.4,9.4-28.2,28.2-49.4)\n"
-			<< "  --bars-grid <dur>    Slice entire audio into equal bar windows (e.g. 4b) using --bpm\n";
+		printCommandHelp(QStringLiteral("analyze"));
 		return EXIT_SUCCESS;
 	}
 
@@ -3541,14 +3991,7 @@ int CodepositorCli::cmdAnalyzeRef(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor analyze-ref <audio-file> [options...]\n"
-			<< "Options:\n"
-			<< "  -r, --role <auto|melody|bass|drums|chords>\n"
-			<< "  --from T / --to T / --bpm N\n"
-			<< "  --summary            Compact summary only (omit raw per-hit/per-note event lists)\n"
-			<< "  --max-events <n>     Cap extracted_notes / drum_hits output (default: 64)\n"
-			<< "  --full               Emit all extracted events without truncation\n";
+		printCommandHelp(QStringLiteral("analyze-ref"));
 		return EXIT_SUCCESS;
 	}
 
@@ -3682,9 +4125,7 @@ int CodepositorCli::cmdMatchAssets(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor match-assets <audio-file> [--kind sample|preset] [--category <cat>] "
-			<< "[--from T] [--to T] [--top 10] [--project <dir>]\n";
+		printCommandHelp(QStringLiteral("match-assets"));
 		return EXIT_SUCCESS;
 	}
 
@@ -3743,10 +4184,7 @@ int CodepositorCli::cmdCompare(const QStringList& rawArgs)
 	QStringList args = rawArgs;
 	if (wantHelp(args))
 	{
-		QTextStream out(stdout);
-		out << "Usage: codepositor compare <candidate.wav> <reference.wav> "
-			<< "[--from T] [--to T] [--ref-from T] [--ref-to T] [--bpm N]\n"
-			<< "All delta values are computed as (candidate - reference).\n";
+		printCommandHelp(QStringLiteral("compare"));
 		return EXIT_SUCCESS;
 	}
 

@@ -44,6 +44,9 @@ public:
 	static int run(int argc, char** argv);
 	static void printHelp();
 	static void printVersion(const char* executableName);
+	static QString formatGlobalHelp();
+	static QString formatCommandHelp(const QString& cmdName);
+	static QString formatAllHelp();
 
 private:
 	static int cmdOpen(const QStringList& args);
