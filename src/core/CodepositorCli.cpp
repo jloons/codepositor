@@ -39,6 +39,7 @@
 #include <QFileInfo>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QSignalBlocker>
 #include <QTemporaryDir>
 #include <QTextStream>
 #include <QThread>
@@ -439,12 +440,13 @@ const std::vector<CommandSpec>& commandRegistry()
 			"  hiphop/boom-bap-kick, hiphop/trap-hats, hiphop/808-bass"},
 		{"preset", "Assets, Theory & Sound Design",
 			"codepositor preset <save|install> ... [options...]",
-			"Save track patches as reusable .preset.yaml or install globally",
+			"Save track patches as reusable .preset.yaml (overwrites existing) or install globally",
 			{
 				{"--project", "-p", "<dir>", "Project directory (default: cwd)"},
-				{"--global", "-g", "", "Save directly to global user preset library"}
+				{"--global", "-g", "", "Save directly to global user preset library"},
+				{"--overwrite", "-f", "", "Overwrite existing preset file (default behavior; accepted for clarity)"}
 			}, 3,
-			"Subcommands:\n  preset save <track-slug> <preset-name> [--project <dir>] [--global]\n  preset install <file.preset.yaml>"},
+			"Subcommands:\n  preset save <track-slug> <preset-name> [--project <dir>] [--global] [--overwrite]\n  preset install <file.preset.yaml>"},
 		{"synth", "Assets, Theory & Sound Design",
 			"codepositor synth \"<expr>\" -o <out.wav> [options...]",
 			"Render mathematical / floatbeat / bytebeat expression to stereo WAV",
@@ -522,6 +524,7 @@ const std::vector<CommandSpec>& commandRegistry()
 				{"--kind", "-k", "<sample|preset>", "Filter asset kind"},
 				{"--category", "-c", "<cat>", "Filter folder category"},
 				{"--top", "-n", "<N>", "Number of top matches to return (default: 10)"},
+				{"--limit", "-l", "<N>", "Alias for --top"},
 				{"--from", "", "<T>", "Start time in reference audio"},
 				{"--to", "", "<T>", "End time in reference audio"},
 				{"--bpm", "", "<N>", "Tempo for bar:beat time ranges"},
@@ -1056,7 +1059,24 @@ std::map<const AutomatableModel*, QString> probeModelParamKeys(
 		return extractSavedParams(saved);
 	};
 
+	std::vector<std::pair<AutomatableModel*, float>> snapshot;
+	snapshot.reserve(models.size());
+	for (AutomatableModel* m : models)
+	{
+		if (m) { snapshot.emplace_back(m, m->value<float>()); }
+	}
+	auto restoreAll = [&]()
+	{
+		for (const auto& [m, val] : snapshot)
+		{
+			QSignalBlocker blocker(m);
+			m->setValue(val);
+		}
+	};
+
 	const auto baseline = captureParams();
+	std::vector<std::pair<AutomatableModel*, std::vector<QString>>> multiChanged;
+
 	for (AutomatableModel* m : models)
 	{
 		if (!m) { continue; }
@@ -1069,20 +1089,65 @@ std::map<const AutomatableModel*, QString> probeModelParamKeys(
 		else if (std::fabs(minV - orig) >= stepV * 0.5f) { probe = minV; }
 		else { continue; }
 
-		m->setValue(probe);
-		const auto after = captureParams();
-		m->setValue(orig);
-
-		for (const auto& [k, v] : after)
+		std::vector<QString> changed;
 		{
-			const auto it = baseline.find(k);
-			if (it == baseline.end() || it->second != v)
+			QSignalBlocker blocker(m);
+			m->setValue(probe);
+			const auto after = captureParams();
+			m->setValue(orig);
+			for (const auto& [k, v] : after)
 			{
-				result[m] = k;
+				const auto it = baseline.find(k);
+				if (it == baseline.end() || it->second != v) { changed.push_back(k); }
+			}
+		}
+
+		// Fallback for plugins that update serialized state via connected slots
+		if (changed.empty())
+		{
+			m->setValue(probe);
+			const auto after = captureParams();
+			restoreAll();
+			for (const auto& [k, v] : after)
+			{
+				const auto it = baseline.find(k);
+				if (it == baseline.end() || it->second != v) { changed.push_back(k); }
+			}
+		}
+
+		if (changed.size() == 1)
+		{
+			result[m] = changed.front();
+		}
+		else if (changed.size() > 1)
+		{
+			multiChanged.emplace_back(m, std::move(changed));
+		}
+	}
+
+	// Disambiguate models that changed multiple keys by excluding already-claimed unique keys
+	std::set<QString> claimed;
+	for (const auto& [_, key] : result) { claimed.insert(key); }
+	for (const auto& [m, keys] : multiChanged)
+	{
+		QString chosen;
+		for (const QString& k : keys)
+		{
+			if (claimed.count(k) == 0)
+			{
+				chosen = k;
 				break;
 			}
 		}
+		if (chosen.isEmpty() && !keys.empty()) { chosen = keys.front(); }
+		if (!chosen.isEmpty())
+		{
+			result[m] = chosen;
+			claimed.insert(chosen);
+		}
 	}
+
+	restoreAll();
 	return result;
 }
 
@@ -2017,6 +2082,25 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 								if (!hint.isEmpty()) { msg += QStringLiteral(" (did you mean '%1'?)").arg(hint); }
 								diagnostics.push_back(YamlDiagnostic{YamlDiagnostic::Severity::Error, filePath,
 									mark.line >= 0 ? mark.line + 1 : 0, mark.column >= 0 ? mark.column + 1 : 0, msg});
+							}
+						}
+
+						// Warn when compressor enables limiter without peakmode: 1 and rms: 0
+						if (effName.trimmed().toLower() == QStringLiteral("compressor") && attrs["limiter"])
+						{
+							const double limVal = attrs["limiter"].as<double>(0.0);
+							if (limVal >= 0.5)
+							{
+								const double peakVal = attrs["peakmode"] ? attrs["peakmode"].as<double>(0.0) : 0.0;
+								const double rmsVal = attrs["rms"] ? attrs["rms"].as<double>(1.0) : 1.0;
+								if (peakVal < 0.5 || rmsVal > 0.0)
+								{
+									const auto mark = attrs["limiter"].Mark();
+									diagnostics.push_back(YamlDiagnostic{YamlDiagnostic::Severity::Warning, filePath,
+										mark.line >= 0 ? mark.line + 1 : 0, mark.column >= 0 ? mark.column + 1 : 0,
+										QStringLiteral("compressor sets 'limiter: 1' without 'peakmode: 1, rms: 0' "
+											"(LMMS defaults to rms: 1, peakmode: 0 which allows transient peaks past threshold)")});
+								}
 							}
 						}
 					}
@@ -3703,6 +3787,7 @@ int CodepositorCli::cmdPreset(const QStringList& rawArgs)
 
 	const OutputFormat fmt = extractFormat(args);
 	const bool installGlobal = takeFlag(args, QStringLiteral("--global"), QStringLiteral("-g"));
+	(void)takeFlag(args, QStringLiteral("--overwrite"), QStringLiteral("-f"));
 	const QString projectDir = takeOptionValue(args, QStringLiteral("--project"), QStringLiteral("-p"));
 	if (!rejectUnknownFlags(args, QStringLiteral("preset"))) { return EXIT_FAILURE; }
 
@@ -4102,7 +4187,7 @@ int CodepositorCli::cmdDescribePlugin(const QStringList& rawArgs)
 				if (!m) { continue; }
 				const auto keyIt = keyMap.find(m);
 				const QString paramKey = (keyIt != keyMap.end()) ? keyIt->second : QString();
-				if (m->displayName().isEmpty() && paramKey.isEmpty()) { continue; }
+				if (paramKey.isEmpty()) { continue; }
 
 				YAML::Node mn(YAML::NodeType::Map);
 				if (!paramKey.isEmpty()) { mn["param"] = toStd(paramKey); }
@@ -4989,7 +5074,9 @@ int CodepositorCli::cmdMatchAssets(const QStringList& rawArgs)
 
 	const QString kind = takeOptionValue(args, QStringLiteral("--kind"), QStringLiteral("-k"));
 	const QString category = takeOptionValue(args, QStringLiteral("--category"), QStringLiteral("-c"));
-	const QString topStr = takeOptionValue(args, QStringLiteral("--top"), QStringLiteral("-n"));
+	QString topStr = takeOptionValue(args, QStringLiteral("--top"), QStringLiteral("-n"));
+	const QString limitStr = takeOptionValue(args, QStringLiteral("--limit"), QStringLiteral("-l"));
+	if (topStr.isEmpty()) { topStr = limitStr; }
 	const QString fromStr = takeOptionValue(args, QStringLiteral("--from"));
 	const QString toStr = takeOptionValue(args, QStringLiteral("--to"));
 	const QString bpmStr = takeOptionValue(args, QStringLiteral("--bpm"));
