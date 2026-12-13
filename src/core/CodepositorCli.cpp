@@ -1450,18 +1450,19 @@ RenderSyncResult renderProjectParallelIfEligible(const RenderSyncOptions& ro)
 	return res;
 }
 
-QString findCaseInsensitiveMatch(const QString& key, const std::set<QString>& validKeys)
+void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagnostic>& diagnostics,
+	const QString& singleFileFilter = QString())
 {
-	const QString low = key.toLower();
-	for (const QString& candidate : validKeys)
+	const QString filterAbs = singleFileFilter.isEmpty()
+		? QString()
+		: QFileInfo(QFileInfo(singleFileFilter).isAbsolute()
+			? singleFileFilter
+			: QDir(projectRoot).filePath(singleFileFilter)).absoluteFilePath();
+	auto matchesFileFilter = [&](const QString& path) -> bool
 	{
-		if (candidate.toLower() == low) { return candidate; }
-	}
-	return QString();
-}
+		return filterAbs.isEmpty() || QFileInfo(path).absoluteFilePath() == filterAbs;
+	};
 
-void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagnostic>& diagnostics)
-{
 	// Upgrade missing mixer_channel warnings to errors in strict mode
 	for (auto& d : diagnostics)
 	{
@@ -1474,6 +1475,88 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 
 	Engine::init(true);
 	PluginFactory::setupSearchPaths();
+
+	static const std::set<QString> validEldataAttrs = {
+		QStringLiteral("fwet"), QStringLiteral("ftype"), QStringLiteral("fcut"), QStringLiteral("fres")
+	};
+	static const std::set<QString> validEldataChildren = {
+		QStringLiteral("elvol"), QStringLiteral("elcut"), QStringLiteral("elres")
+	};
+	static const std::set<QString> validEnvAttrs = {
+		QStringLiteral("pdel"), QStringLiteral("att"), QStringLiteral("hold"), QStringLiteral("dec"),
+		QStringLiteral("sustain"), QStringLiteral("rel"), QStringLiteral("amt"),
+		QStringLiteral("lshp"), QStringLiteral("lpdel"), QStringLiteral("latt"),
+		QStringLiteral("lspd"), QStringLiteral("lamt"), QStringLiteral("x100"),
+		QStringLiteral("ctlenvamt"), QStringLiteral("userwavefile")
+	};
+
+	auto validateEldataNode = [&](const YAML::Node& eldataNode, const QString& filePath)
+	{
+		if (!eldataNode || !eldataNode.IsMap()) { return; }
+		if (const YAML::Node attrs = eldataNode["attrs"]; attrs && attrs.IsMap())
+		{
+			for (const auto& kv : attrs)
+			{
+				const QString k = QString::fromStdString(kv.first.as<std::string>(""));
+				if (validEldataAttrs.count(k) == 0)
+				{
+					const QString hint = findClosestString(k, validEldataAttrs);
+					const auto mark = kv.first.Mark();
+					QString msg = QStringLiteral("Unknown eldata attribute '%1'").arg(k);
+					if (!hint.isEmpty()) { msg += QStringLiteral(" (did you mean '%1'?)").arg(hint); }
+					diagnostics.push_back(YamlDiagnostic{YamlDiagnostic::Severity::Error, filePath,
+						mark.line >= 0 ? mark.line + 1 : 0, mark.column >= 0 ? mark.column + 1 : 0, msg});
+				}
+			}
+		}
+		if (const YAML::Node children = eldataNode["children"]; children && children.IsSequence())
+		{
+			for (const auto& ch : children)
+			{
+				if (!ch.IsMap() || !ch["tag"]) { continue; }
+				const QString tag = QString::fromStdString(ch["tag"].as<std::string>(""));
+				if (tag == QStringLiteral("automatablemodel") || tag == QStringLiteral("connection")
+					|| validEldataAttrs.count(tag) > 0)
+				{
+					continue;
+				}
+				if (validEldataChildren.count(tag) == 0)
+				{
+					const QString hint = findClosestString(tag, validEldataChildren);
+					const auto mark = ch["tag"].Mark();
+					QString msg = QStringLiteral("Unknown eldata child tag '%1' (valid: elvol, elcut, elres)").arg(tag);
+					if (!hint.isEmpty()) { msg += QStringLiteral(" (did you mean '%1'?)").arg(hint); }
+					diagnostics.push_back(YamlDiagnostic{YamlDiagnostic::Severity::Error, filePath,
+						mark.line >= 0 ? mark.line + 1 : 0, mark.column >= 0 ? mark.column + 1 : 0, msg});
+					continue;
+				}
+				if (const YAML::Node eAttrs = ch["attrs"]; eAttrs && eAttrs.IsMap())
+				{
+					for (const auto& kv : eAttrs)
+					{
+						const QString k = QString::fromStdString(kv.first.as<std::string>(""));
+						if (validEnvAttrs.count(k) == 0)
+						{
+							const auto mark = kv.first.Mark();
+							QString msg;
+							if (k == QStringLiteral("sus"))
+							{
+								msg = QStringLiteral("Legacy inverted attribute 'sus' in %1 (did you mean 'sustain'?)").arg(tag);
+							}
+							else
+							{
+								const QString hint = findClosestString(k, validEnvAttrs);
+								msg = QStringLiteral("Unknown attribute '%1' in eldata/%2").arg(k, tag);
+								if (!hint.isEmpty()) { msg += QStringLiteral(" (did you mean '%1'?)").arg(hint); }
+							}
+							diagnostics.push_back(YamlDiagnostic{YamlDiagnostic::Severity::Error, filePath,
+								mark.line >= 0 ? mark.line + 1 : 0, mark.column >= 0 ? mark.column + 1 : 0, msg});
+						}
+					}
+				}
+			}
+		}
+	};
 
 	std::map<QString, std::set<QString>> instValidKeys;
 	std::map<QString, std::pair<QString, std::set<QString>>> effValidInfo; // name -> (controls_tag, valid attrs)
@@ -1583,7 +1666,7 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 							const QString k = QString::fromStdString(kv.first.as<std::string>(""));
 							if (validAttrs.count(k) == 0)
 							{
-								const QString hint = findCaseInsensitiveMatch(k, validAttrs);
+								const QString hint = findClosestString(k, validAttrs);
 								const auto mark = kv.first.Mark();
 								QString msg = QStringLiteral("Unknown control attribute '%1' for effect '%2'")
 									.arg(k, effName);
@@ -1605,7 +1688,7 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 							}
 							if (validAttrs.count(k) == 0)
 							{
-								const QString hint = findCaseInsensitiveMatch(k, validAttrs);
+								const QString hint = findClosestString(k, validAttrs);
 								const auto mark = ch["tag"].Mark();
 								QString msg = QStringLiteral("Unknown control child '%1' for effect '%2'")
 									.arg(k, effName);
@@ -1627,7 +1710,7 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 		for (const QString& sub : tracksDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name))
 		{
 			const QString trackFile = tracksDir.filePath(sub + QStringLiteral("/track.yaml"));
-			if (!QFileInfo::exists(trackFile)) { continue; }
+			if (!QFileInfo::exists(trackFile) || !matchesFileFilter(trackFile)) { continue; }
 			try
 			{
 				const YAML::Node node = YAML::LoadFile(toStd(trackFile));
@@ -1671,7 +1754,7 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 							const QString k = QString::fromStdString(kv.first.as<std::string>(""));
 							if (validKeys->count(k) == 0)
 							{
-								const QString hint = findCaseInsensitiveMatch(k, *validKeys);
+								const QString hint = findClosestString(k, *validKeys);
 								const auto mark = kv.first.Mark();
 								QString msg = QStringLiteral("Unknown parameter '%1' for instrument '%2'")
 									.arg(k, instName);
@@ -1682,7 +1765,57 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 						}
 					}
 				}
+				if (node["eldata"]) { validateEldataNode(node["eldata"], trackFile); }
 				if (node["fx_chain"]) { validateFxChainNode(node["fx_chain"], trackFile); }
+			}
+			catch (...) {}
+		}
+	}
+
+	// Validate project-local presets/*.preset.yaml
+	const QDir presetsDir(QDir(projectRoot).filePath(QStringLiteral("presets")));
+	if (presetsDir.exists())
+	{
+		for (const QString& pf : presetsDir.entryList({QStringLiteral("*.preset.yaml"), QStringLiteral("*.yaml"), QStringLiteral("*.yml")},
+			QDir::Files, QDir::Name))
+		{
+			const QString pFile = presetsDir.filePath(pf);
+			if (!matchesFileFilter(pFile)) { continue; }
+			try
+			{
+				const YAML::Node pNode = YAML::LoadFile(toStd(pFile));
+				if (!pNode || !pNode.IsMap()) { continue; }
+				if (pNode["instrument"])
+				{
+					const QString instName = QString::fromStdString(pNode["instrument"].as<std::string>(""));
+					const auto validKeys = getInstrumentKeys(instName);
+					if (!validKeys.has_value())
+					{
+						const auto mark = pNode["instrument"].Mark();
+						diagnostics.push_back(YamlDiagnostic{YamlDiagnostic::Severity::Error, pFile,
+							mark.line >= 0 ? mark.line + 1 : 0, mark.column >= 0 ? mark.column + 1 : 0,
+							QStringLiteral("Instrument plugin '%1' in preset is not installed in this build").arg(instName)});
+					}
+					else if (const YAML::Node params = pNode["params"]; params && params.IsMap() && !validKeys->empty())
+					{
+						for (const auto& kv : params)
+						{
+							const QString k = QString::fromStdString(kv.first.as<std::string>(""));
+							if (validKeys->count(k) == 0)
+							{
+								const QString hint = findClosestString(k, *validKeys);
+								const auto mark = kv.first.Mark();
+								QString msg = QStringLiteral("Unknown parameter '%1' for instrument '%2' in preset")
+									.arg(k, instName);
+								if (!hint.isEmpty()) { msg += QStringLiteral(" (did you mean '%1'?)").arg(hint); }
+								diagnostics.push_back(YamlDiagnostic{YamlDiagnostic::Severity::Error, pFile,
+									mark.line >= 0 ? mark.line + 1 : 0, mark.column >= 0 ? mark.column + 1 : 0, msg});
+							}
+						}
+					}
+				}
+				if (pNode["eldata"]) { validateEldataNode(pNode["eldata"], pFile); }
+				if (pNode["fx_chain"]) { validateFxChainNode(pNode["fx_chain"], pFile); }
 			}
 			catch (...) {}
 		}
@@ -1701,7 +1834,7 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 				const YAML::Node node = YAML::LoadFile(toStd(mFile));
 				if (node && node.IsMap())
 				{
-					if (node["fx_chain"]) { validateFxChainNode(node["fx_chain"], mFile); }
+					if (node["fx_chain"] && matchesFileFilter(mFile)) { validateFxChainNode(node["fx_chain"], mFile); }
 					const int idx = node["index"] ? node["index"].as<int>(0) : 0;
 					const QString name = node["name"] ? QString::fromStdString(node["name"].as<std::string>(""))
 						: QFileInfo(mFile).completeBaseName();
@@ -1735,7 +1868,7 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 		for (const QString& sub : tracksDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name))
 		{
 			const QString trackFile = tracksDir.filePath(sub + QStringLiteral("/track.yaml"));
-			if (!QFileInfo::exists(trackFile)) { continue; }
+			if (!QFileInfo::exists(trackFile) || !matchesFileFilter(trackFile)) { continue; }
 			try
 			{
 				const YAML::Node node = YAML::LoadFile(toStd(trackFile));
@@ -1783,6 +1916,7 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 			for (const QString& cf : clipsDir.entryList({QStringLiteral("*.yaml"), QStringLiteral("*.yml")}, QDir::Files, QDir::Name))
 			{
 				const QString cPath = clipsDir.filePath(cf);
+				if (!matchesFileFilter(cPath)) { continue; }
 				try
 				{
 					const YAML::Node cNode = YAML::LoadFile(toStd(cPath));
@@ -1800,7 +1934,7 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 								const auto validKeys = getInstrumentKeys(it->second);
 								if (validKeys.has_value() && !validKeys->empty() && validKeys->count(parts[3]) == 0)
 								{
-									const QString hint = findCaseInsensitiveMatch(parts[3], *validKeys);
+									const QString hint = findClosestString(parts[3], *validKeys);
 									QString msg = QStringLiteral("Unknown instrument parameter '%1' in automation target '%2' (instrument '%3')")
 										.arg(parts[3], target, it->second);
 									if (!hint.isEmpty()) { msg += QStringLiteral(" (did you mean '%1'?)").arg(hint); }
@@ -1827,7 +1961,7 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 								const auto effInfo = getEffectInfo(effName);
 								if (effInfo.has_value() && !effInfo->second.empty() && effInfo->second.count(pKey) == 0)
 								{
-									const QString hint = findCaseInsensitiveMatch(pKey, effInfo->second);
+									const QString hint = findClosestString(pKey, effInfo->second);
 									QString msg = QStringLiteral("Unknown effect parameter '%1' in automation target '%2' (effect '%3')")
 										.arg(pKey, target, effName);
 									if (!hint.isEmpty()) { msg += QStringLiteral(" (did you mean '%1'?)").arg(hint); }
@@ -2220,9 +2354,9 @@ int CodepositorCli::cmdValidate(const QStringList& rawArgs)
 		? ProjectYamlFormat::compileProject(projectDir, false)
 		: ProjectYamlFormat::compileFile(projectDir, singleFile);
 
-	if (strict && singleFile.isEmpty())
+	if (strict)
 	{
-		runStrictPluginValidation(res.projectRoot, res.diagnostics);
+		runStrictPluginValidation(res.projectRoot, res.diagnostics, singleFile);
 		res.ok = !res.hasErrors();
 	}
 
@@ -2382,7 +2516,7 @@ int CodepositorCli::cmdSchema(const QStringList& rawArgs)
 			<< "    fres: 0.7             # resonance Q (0.01..10)\n"
 			<< "  children:\n"
 			<< "    - tag: elvol          # also: elcut, elres\n"
-			<< "      attrs: {amt: 1, att: 0.01, hold: 0, dec: 0.4, sust: 0.6, rel: 0.35}\n"
+			<< "      attrs: {amt: 1, att: 0.01, hold: 0, dec: 0.4, sustain: 0.6, rel: 0.35}\n"
 			<< "fx_chain:                 # see `codepositor schema fx`\n"
 			<< "  enabled: true\n"
 			<< "  effects: []\n\n";
@@ -2418,6 +2552,7 @@ int CodepositorCli::cmdSchema(const QStringList& rawArgs)
 			<< "progression: linear       # discrete | linear | cubic\n"
 			<< "targets:\n"
 			<< "  - \"tracks/01_keys/eldata/fcut\"   # run `codepositor list-targets` for all valid paths\n"
+			<< "  - \"mixer/1/sends/4\"              # numeric index alias, <index>_<slug(name)>, or mixer filename\n"
 			<< "points:\n"
 			<< "  - {at: \"1:1\", value: 400}\n"
 			<< "  - {at: \"5:1\", value: 4200}\n\n";
@@ -2460,7 +2595,7 @@ int CodepositorCli::cmdSchema(const QStringList& rawArgs)
 			<< "      controls:\n"
 			<< "        - tag: ReverbSCControls\n"
 			<< "          attrs: {size: 0.80, color: 6500, input_gain: 0, output_gain: 0}\n"
-			<< "    - name: delay                # tag: Delay (DelayTimeSamples, LfoTime, LfoAmount, FeebackAmount, OutGain)\n"
+			<< "    - name: delay                # tag: Delay (DelayTimeSamples, LfoFrequency, LfoAmount, FeebackAmount, OutGain)\n"
 			<< "      on: true\n"
 			<< "      wet: 0.25\n"
 			<< "      controls:\n"

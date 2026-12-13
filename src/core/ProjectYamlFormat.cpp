@@ -1741,7 +1741,7 @@ YamlCompileResult ProjectYamlFormat::compileFile(const QString& projectRoot, con
 	}
 	else if (fi.fileName() == QStringLiteral("track.yaml"))
 	{
-		QDomElement el = compileTrackDirToDom(res.projectRoot, fi.absolutePath(), sig, doc, res.diagnostics);
+		QDomElement el = compileTrackDirToDom(res.projectRoot, QFileInfo(absFile).absolutePath(), sig, doc, res.diagnostics);
 		if (!el.isNull()) { doc.appendChild(el); }
 	}
 	else if (relPath.contains(QStringLiteral("/clips/")))
@@ -2475,6 +2475,24 @@ YamlCompileResult ProjectYamlFormat::compileProject(const QString& projectPath, 
 							&& envTag != QStringLiteral("elres"))
 						{
 							errOut = QStringLiteral("Unknown eldata sub-section '%1' in target '%2' (valid: elvol, elcut, elres)").arg(envTag, target);
+							return std::nullopt;
+						}
+						static const std::set<QString> validEnvTargets = {
+							QStringLiteral("pdel"), QStringLiteral("att"), QStringLiteral("hold"), QStringLiteral("dec"),
+							QStringLiteral("sustain"), QStringLiteral("rel"), QStringLiteral("amt"),
+							QStringLiteral("lshp"), QStringLiteral("lpdel"), QStringLiteral("latt"),
+							QStringLiteral("lspd"), QStringLiteral("lamt"), QStringLiteral("x100"),
+							QStringLiteral("ctlenvamt")
+						};
+						if (validEnvTargets.count(parts[4]) == 0)
+						{
+							QString extra;
+							if (parts[4] == QStringLiteral("sust") || parts[4] == QStringLiteral("sus"))
+							{
+								extra = QStringLiteral(" (did you mean 'sustain'?)");
+							}
+							errOut = QStringLiteral("Unknown %1 attribute '%2' in target '%3'%4 (valid: pdel, att, hold, dec, sustain, rel, amt, lshp, lpdel, latt, lspd, lamt, x100, ctlenvamt)")
+								.arg(envTag, parts[4], target, extra);
 							return std::nullopt;
 						}
 						QDomElement envEl = eldata.firstChildElement(envTag);
