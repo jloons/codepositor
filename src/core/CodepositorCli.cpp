@@ -58,6 +58,7 @@
 #include "Engine.h"
 #include "Instrument.h"
 #include "InstrumentTrack.h"
+#include "Mixer.h"
 #include "MusicalNotation.h"
 #include "OutputSettings.h"
 #include "Plugin.h"
@@ -479,6 +480,7 @@ const std::vector<CommandSpec>& commandRegistry()
 				{"--stems", "", "", "Export one file per track named <slug>.<ext>"},
 				{"--uniform-length", "", "", "Align all stems to full project length (default with --stems)"},
 				{"--no-uniform-length", "", "", "Stop each stem after its own last clip"},
+				{"--bypass-master-fx", "", "", "Bypass Master channel FX chain when rendering tracks/stems"},
 				{"--jobs", "-j", "<n>", "Parallel worker processes for --stems (default: auto; 1 = sequential)"},
 				{"--audio-format", "-f", "<ext>", "Override audio format (wav, flac, ogg, mp3)"},
 				{"--samplerate", "-s", "<hz>", "Sample rate (default: 44100)"},
@@ -492,6 +494,7 @@ const std::vector<CommandSpec>& commandRegistry()
 				{"--bars", "", "<START-END>", "1-based inclusive bar slice (e.g. 5-8)"},
 				{"--preroll", "", "<bars>", "Preroll bars before --bars start (e.g. 1b)"},
 				{"--jobs", "-j", "<n>", "Parallel worker processes (default: auto; 1 = sequential)"},
+				{"--post-master-stems", "", "", "Include Master FX chain when measuring individual track stems (default: pre-master)"},
 				{"--check-profile", "", "<profile>", "Check mix against genre targets (lofi-rap, synthwave, edm, acoustic, pop)"}
 			}, 1, nullptr},
 		{"analyze", "Build & Audio Verification",
@@ -1300,6 +1303,8 @@ struct RenderSyncOptions
 	OutputSettings settings{44100, 192, OutputSettings::BitDepth::Depth16Bit, OutputSettings::StereoMode::JointStereo};
 	bool stemsMode = false;
 	bool uniformLength = true; // align stem length to full project length when --bars is not specified
+	bool bypassMasterFx = false; // bypass Master FX chain for primary render
+	bool bypassMasterFxForStems = false; // bypass Master FX chain for per-track stems (e.g. mix-report)
 	int jobs = 0; // 0 = auto parallel workers, 1 = sequential in-process
 	QString barsSpec;
 	QString prerollSpec;
@@ -1455,6 +1460,26 @@ RenderSyncResult renderProjectSync(const RenderSyncOptions& ro)
 		QDir().mkpath(QFileInfo(ro.outputPath).absolutePath());
 	}
 
+	auto setMasterFxEnabled = [&](bool enabled)
+	{
+		if (auto* mixer = Engine::mixer())
+		{
+			if (auto* masterCh = mixer->mixerChannel(0))
+			{
+				masterCh->m_fxChain.enabledModel().setValue(enabled);
+			}
+		}
+	};
+
+	const bool masterFxInitiallyEnabled = Engine::mixer() && Engine::mixer()->mixerChannel(0)
+		? Engine::mixer()->mixerChannel(0)->m_fxChain.enabledModel().value()
+		: false;
+
+	if (ro.bypassMasterFx || (ro.stemsMode && ro.bypassMasterFxForStems))
+	{
+		setMasterFxEnabled(false);
+	}
+
 	QEventLoop loop;
 	auto rm = std::make_unique<RenderManager>(ro.settings, ro.format, ro.outputPath);
 	rm->setTrackSlugs(trackSlugMap);
@@ -1469,6 +1494,8 @@ RenderSyncResult renderProjectSync(const RenderSyncOptions& ro)
 
 	if (!ro.stemsMode && !ro.stemsOutputDir.isEmpty())
 	{
+		if (ro.bypassMasterFxForStems) { setMasterFxEnabled(false); }
+		else { setMasterFxEnabled(masterFxInitiallyEnabled); }
 		QDir().mkpath(ro.stemsOutputDir);
 		QEventLoop stemLoop;
 		auto srm = std::make_unique<RenderManager>(ro.settings, ro.format, ro.stemsOutputDir);
@@ -1596,7 +1623,7 @@ RenderSyncResult renderProjectParallelIfEligible(const RenderSyncOptions& ro)
 	};
 	std::vector<WorkerJob> queue;
 
-	auto buildBaseArgs = [&](const QString& outFile, const QString& trackSlug, bool useBars) -> QStringList
+	auto buildBaseArgs = [&](const QString& outFile, const QString& trackSlug, bool useBars, bool bypassMasterFx) -> QStringList
 	{
 		QStringList a;
 		a << QStringLiteral("render") << ro.inputPath << QStringLiteral("-o") << outFile
@@ -1624,17 +1651,22 @@ RenderSyncResult renderProjectParallelIfEligible(const RenderSyncOptions& ro)
 		{
 			a << QStringLiteral("--tracks") << trackSlug;
 		}
+		if (bypassMasterFx)
+		{
+			a << QStringLiteral("--bypass-master-fx");
+		}
 		return a;
 	};
 
 	if (!ro.stemsMode)
 	{
-		queue.push_back(WorkerJob{QString(), ro.outputPath, buildBaseArgs(ro.outputPath, QString(), false)});
+		queue.push_back(WorkerJob{QString(), ro.outputPath, buildBaseArgs(ro.outputPath, QString(), false, ro.bypassMasterFx)});
 	}
+	const bool stemBypass = ro.bypassMasterFx || ro.bypassMasterFxForStems;
 	for (const QString& slug : targetSlugs)
 	{
 		const QString stemFile = QDir(stemsDir).filePath(slug + ext);
-		queue.push_back(WorkerJob{slug, stemFile, buildBaseArgs(stemFile, slug, true)});
+		queue.push_back(WorkerJob{slug, stemFile, buildBaseArgs(stemFile, slug, true, stemBypass)});
 		res.renderedStems.push_back({slug, stemFile});
 	}
 
@@ -4542,6 +4574,7 @@ int CodepositorCli::cmdRender(const QStringList& rawArgs)
 	const bool stemsMode = takeFlag(args, QStringLiteral("--stems"));
 	const bool uniformFlag = takeFlag(args, QStringLiteral("--uniform-length"));
 	const bool noUniformFlag = takeFlag(args, QStringLiteral("--no-uniform-length"));
+	const bool bypassMasterFx = takeFlag(args, QStringLiteral("--bypass-master-fx"));
 	const QString jobsStr = takeOptionValue(args, QStringLiteral("--jobs"), QStringLiteral("-j"));
 	const bool floatDepth = takeFlag(args, QStringLiteral("--float"), QStringLiteral("-a"));
 	if (!rejectUnknownFlags(args, QStringLiteral("render"))) { return EXIT_FAILURE; }
@@ -4572,6 +4605,8 @@ int CodepositorCli::cmdRender(const QStringList& rawArgs)
 	ro.settings = os;
 	ro.stemsMode = stemsMode;
 	ro.uniformLength = noUniformFlag ? false : (uniformFlag || stemsMode);
+	ro.bypassMasterFx = bypassMasterFx;
+	ro.bypassMasterFxForStems = bypassMasterFx;
 	ro.jobs = jobsStr.isEmpty() ? 0 : std::max(1, jobsStr.toInt());
 	ro.barsSpec = barsSpec;
 	ro.prerollSpec = prerollSpec;
@@ -4589,7 +4624,9 @@ int CodepositorCli::cmdRender(const QStringList& rawArgs)
 	out["status"] = "ok";
 	out["input"] = toStd(inputPath);
 	out["output"] = toStd(outputPath);
-	out["mode"] = stemsMode ? "stems" : "mix";
+	if (stemsMode) { out["mode"] = "stems"; }
+	else { out["mode"] = "mix"; }
+	if (bypassMasterFx) { out["bypass_master_fx"] = true; }
 	if (!barsSpec.isEmpty()) { out["bars"] = toStd(barsSpec); }
 	if (!prerollSpec.isEmpty()) { out["preroll"] = toStd(prerollSpec); }
 	if (!tracksFilter.isEmpty()) { out["tracks"] = toStd(tracksFilter); }
@@ -4630,6 +4667,7 @@ int CodepositorCli::cmdMixReport(const QStringList& rawArgs)
 	const QString barsSpec = takeOptionValue(args, QStringLiteral("--bars"));
 	const QString prerollSpec = takeOptionValue(args, QStringLiteral("--preroll"));
 	const QString jobsStr = takeOptionValue(args, QStringLiteral("--jobs"), QStringLiteral("-j"));
+	const bool postMasterStems = takeFlag(args, QStringLiteral("--post-master-stems"));
 	const QString checkProfile = takeOptionValue(args, QStringLiteral("--check-profile"));
 	if (!rejectUnknownFlags(args, QStringLiteral("mix-report"))) { return EXIT_FAILURE; }
 	const QString projectDir = args.isEmpty() ? QDir::currentPath() : args.first();
@@ -4668,6 +4706,8 @@ int CodepositorCli::cmdMixReport(const QStringList& rawArgs)
 	masterOpts.settings = os;
 	masterOpts.stemsMode = false;
 	masterOpts.uniformLength = true;
+	masterOpts.bypassMasterFx = false;
+	masterOpts.bypassMasterFxForStems = !postMasterStems;
 	masterOpts.jobs = jobsStr.isEmpty() ? 0 : std::max(1, jobsStr.toInt());
 	masterOpts.barsSpec = barsSpec;
 	masterOpts.prerollSpec = prerollSpec;
@@ -4690,6 +4730,7 @@ int CodepositorCli::cmdMixReport(const QStringList& rawArgs)
 
 	YAML::Node out(YAML::NodeType::Map);
 	out["project"] = toStd(projectDir);
+	out["stems_fx_mode"] = postMasterStems ? "post-master" : "pre-master";
 	if (!barsSpec.isEmpty()) { out["bars"] = toStd(barsSpec); }
 	if (!prerollSpec.isEmpty()) { out["preroll"] = toStd(prerollSpec); }
 	out["master"] = analysisToYaml(masterRep);
