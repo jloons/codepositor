@@ -5,6 +5,24 @@ All notable changes to **Codepositor** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-13
+
+### Added
+- **LADSPA & CAPS Effect Suite Enabled**: Added `LadspaEffect` to `PLUGIN_LIST` (including bundled CAPS LADSPA plugins such as `AmpVTS`, `Cabinet`, `Chorus`, `Clip`, `Compress`, `Eq`, `Phaser`, `Plate`, `Plate2x2`, `Scape`) and added explicit host-compilation diagnostics in `list-effects --include-ladspa` / `--include-lv2`.
+- **Pre-Master FX Stems (`--bypass-master-fx` & `mix-report` Default)**: Added `--bypass-master-fx` to `codepositor render` for exporting clean pre-master stems for external DAWs, and updated `codepositor mix-report` to measure individual track stems **pre-master FX** by default (`stems_fx_mode: pre-master`; pass `--post-master-stems` to opt into post-master stem analysis) while keeping the full Master FX chain active on the master mix.
+- **Declarative `waveshaper` Curves (`curve:` & `drive:`)**: `ProjectYamlFormat` now synthesizes canonical 200-sample base64 `waveShape` blobs from declarative `curve: linear|softclip|tanh|tube|hardclip|foldback` and `drive: 0.5..10.0` attributes on `waveshapercontrols`, validated by `validate --strict` (with native GUI round-trip support tracked in `doc/roadmap.md`).
+- **Rhythmic Sidechain Automation & Electronic/Phonk Patterns**: Added `electronic/sidechain-pump` (emits a native, GUI-editable `kind: automation` cubic/linear ducking clip targeting any semantic parameter), `electronic/offbeat-hats`, `electronic/buildup-roll` (with `--drop-gap`), and `phonk/cowbell-groove` (syncopated 3-3-2 tresillo).
+- **Expanded Genre Mix Profiles**: Added `phonk`, `trap`, `dnb`, and `house` profiles to `--check-profile` in `mix-report` and `analyze` alongside recalibrated `lofi-rap`, `synthwave`, `edm`, `acoustic`, and `pop`.
+
+### Changed
+- **Power-Spectrum `spectral_centroid_hz` & Asset Index v3**: Aligned `AudioAnalyzer`'s `spectral_centroid_hz` calculation to the power spectrum (`|X(f)|^2`, matching `spectral_rolloff_hz`), recalibrated brightness tags (`dark`/`warm`/`bright`) and mix profile centroid ranges, and bumped `AssetIndex` to `format_version: 3` so outdated caches rebuild cleanly.
+- **Master Brickwall Limiter Guidance & Strict Warning**: Documented the `compressor` Master Brickwall Limiter recipe (`peakmode: 1, rms: 0, limiter: 1, lookahead: 1, lookaheadLength: 5`) in `SKILL.md` and `codepositor schema fx`, and added a `validate --strict` warning when `compressor` enables `limiter: 1` without `peakmode: 1, rms: 0` (preserving upstream LMMS defaults).
+
+### Fixed
+- **`describe-plugin` Control Probing & UI-Only Controls**: Fixed `probeModelParamKeys()` with `QSignalBlocker` + full model snapshot/restore and multi-key disambiguation so `describe-plugin audiofileprocessor` maps `Start of sample` → `sframe` and `Loopback point` → `lframe` cleanly, and omitted unserialized UI-only models (such as `Selected graph` in `xpressive`) from `controls:`.
+- **CLI Flag Consistency**: Added `--limit` / `-l` as an alias for `--top` / `-n` in `match-assets`, and accepted `--overwrite` / `-f` on `preset save`.
+- **`analyze --bars-grid` Tail Labeling & `analyze-ref` One-Shot Defaults**: Trailing partial windows in `--bars-grid` are now labeled as `bars <N> (tail, <X.X>s)`, and `analyze-ref` now emits `null` for `estimated_bpm` on clips `< 2.0s` and for `detected_key` on drum / short non-tonal one-shots.
+
 ## [0.4.0] - 2026-12-13
 
 ### Added

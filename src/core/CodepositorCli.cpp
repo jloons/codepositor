@@ -3079,19 +3079,25 @@ int CodepositorCli::cmdSchema(const QStringList& rawArgs)
 			<< "      controls:\n"
 			<< "        - tag: Delay\n"
 			<< "          attrs: {DelayTimeSamples: 0.375, FeebackAmount: 0.35}  # note LMMS spelling without 'd'\n"
-			<< "    - name: compressor           # tag: CompressorControls (threshold, ratio, attack, release, knee, outGain)\n"
+			<< "    - name: compressor           # tag: CompressorControls (Master Brickwall Limiter needs peakmode: 1, rms: 0!)\n"
 			<< "      on: true\n"
 			<< "      wet: 1.0\n"
 			<< "      controls:\n"
 			<< "        - tag: CompressorControls\n"
-			<< "          attrs: {threshold: -16, ratio: 3.0, attack: 10, release: 100}\n"
+			<< "          attrs: {threshold: -1.5, ratio: 20, attack: 0.01, release: 60, knee: 0, limiter: 1, peakmode: 1, rms: 0, lookahead: 1, lookaheadLength: 5}\n"
+			<< "    - name: waveshaper           # tag: waveshapercontrols (declarative curve: linear|softclip|tanh|tube|hardclip|foldback, drive: 0.5..10.0)\n"
+			<< "      on: true\n"
+			<< "      wet: 1.0\n"
+			<< "      controls:\n"
+			<< "        - tag: waveshapercontrols\n"
+			<< "          attrs: {inputGain: 1.4, outputGain: 0.9, curve: tanh, drive: 3.5}\n"
 			<< "    - name: stereoenhancer       # tag: stereoenhancercontrols (width: 0..180)\n"
 			<< "      on: true\n"
 			<< "      wet: 0.6\n"
 			<< "      controls:\n"
 			<< "        - tag: stereoenhancercontrols\n"
 			<< "          attrs: {width: 55}\n"
-			<< "# Other tags: eq -> Eq | waveshaper -> waveshapercontrols | bassbooster -> bassboostercontrols | amplifier -> AmplifierControls\n\n";
+			<< "# Other tags: eq -> Eq | bassbooster -> bassboostercontrols | amplifier -> AmplifierControls | ladspaeffect -> ladspacontrols\n\n";
 	}
 
 	if (all || topic == QStringLiteral("preset"))

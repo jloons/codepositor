@@ -60,8 +60,14 @@ Create or globally install reusable \fI*.preset.yaml\fR assets.
 .BR synth " <expr> -o <out.wav>"
 Render mathematical/floatbeat/bytebeat expressions directly to WAV.
 .TP
-.BR render " [dir] -o <out> [--bars START-END] [--tracks a,b] [--stems]"
-Export full audio (WAV, FLAC, OGG, MP3), stems, or partial bar slices.
+.BR render " [dir] -o <out> [--bars START-END] [--tracks a,b] [--stems] [--bypass-master-fx]"
+Export full audio (WAV, FLAC, OGG, MP3), parallel stems (optionally pre-master FX), or partial bar slices.
+.TP
+.BR mix-report " [dir] [--bars START-END] [--post-master-stems] [--check-profile <profile>]"
+Render master mix + pre-master FX per-track stems in parallel with mix diagnostics and genre profile verification.
+.TP
+.BR pattern " <genre>/<name>|list [options...]"
+Generate GUI-compatible MIDI or automation clip YAML (chords, bass, drums, buildup rolls, cowbell grooves, sidechain ducking).
 .TP
 .BR analyze ", " analyze-ref ", " match-assets ", " compare
 Analyze audio loudness/EQ/stereo/reverb, extract stem events, match timbres, or diff candidate vs reference audio.

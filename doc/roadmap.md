@@ -16,6 +16,9 @@ In electronic genres (synthwave, house, EDM, trap), repeating a 1–4 bar groove
 2. **First-Class YAML for `PatternTrack` / `PatternStore`**:
    - LMMS already has a native reusable pattern engine (`PatternTrack` / Beat+Bassline Editor), which today serializes via the opaque `pattern_store_raw:` fallback.
    - Designing a clean, modular YAML representation (`patterns/<slug>.yaml` + `kind: pattern` clips referencing pattern slugs) would expose LMMS's native pattern reuse directly to agents while preserving full GUI compatibility.
+3. **Native `AutomationClip` Loop / `repeat: N` & External Sidechain Input in `Compressor`**:
+   - Extend native looping to `AutomationClip` so rhythmic curves (such as `electronic/sidechain-pump` introduced in `v0.5.0`) do not need to emit repeated beat points across long sections.
+   - Add a native external sidechain key input bus selector to `Compressor` / `CompressorControlDialog` for true audio-driven ducking without manual `peakcontrollereffect` wiring.
 
 ---
 
@@ -37,6 +40,13 @@ Currently, several Codepositor-specific concepts live at the YAML layer and are 
 - **`key` signature (`project.yaml`)**: Should become a first-class property on `lmms::Song` (persisted in `<head>`, editable in the GUI toolbar, and wired into Piano Roll scale highlighting).
 - **`preset:` inheritance (`track.yaml`)**: Should be tracked natively on `InstrumentTrack` so modifying a track's `vol`/`pan`/`mixer_channel` in the GUI keeps `preset:` plus only overridden `params:` rather than flattening the whole patch.
 - **Non-destructive clip groove (`swing`, `humanize_timing_ms`, `humanize_vel`)**: Currently baked at YAML compile time; editing a note in the Piano Roll overwrites the clip with baked timestamps. Storing groove parameters natively on `MidiClip` (applied at playback/render time with a toggleable "Bake Groove" action in the GUI) will make groove 100% non-destructive across CLI and GUI.
+- **Native Parametric `WaveShaper` (`curve` & `drive`) + Asymmetric Saturation (`tube`)**:
+  - In `v0.5.0`, the YAML compiler synthesizes `curve: linear|softclip|tanh|tube|hardclip|foldback` + `drive: 0.5..10.0` directly into LMMS's canonical 200-sample base64 `waveShape` blob. Because `WaveShaperControls` currently only knows the raw `waveShape` array, editing and saving that channel/track in `codepositor-studio` flattens `curve:`/`drive:` back into an opaque `waveShape` blob.
+  - Furthermore, LMMS's `WaveShaperEffect` indexes the lookup table via `qAbs(s[i])` (strictly odd-symmetric `f(-x) = -f(x)`), so true even-harmonic asymmetric `tube` saturation is not representable without extending the plugin DSP.
+  - **Future Core/GUI Upgrade**: Add native `curve` mode & `drive` models to `WaveShaperControls` + `WaveShaperControlDialog` (preserving declarative YAML across GUI round-trips unless the user switches to freehand drawing), and support bipolar/asymmetric transfer curves (or a dedicated `Saturator` plugin).
+- **GUI Stem Export & Compressor Limiter Ergonomics**:
+  - Expose *Bypass Master FX* (`--bypass-master-fx`) and configurable reverb tail duration in `codepositor-studio`'s track export dialog for full parity with the CLI.
+  - Add a one-click *Brickwall Limiter* mode/preset button in `CompressorControlDialog` (`peakmode: 1, rms: 0, limiter: 1, lookahead: 1`) without altering upstream LMMS's historical default constructor values (`rms: 1, peakmode: 0`).
 
 ---
 
@@ -71,8 +81,8 @@ Items to refine when expanding the GUI live-sync engine:
   - `Delay` effect uses `FeebackAmount` (missing the `'d'`) as its serialized XML attribute name.
   - Native effect control tags have inconsistent casing (`ReverbSCControls`, `CompressorControls`, `Eq`, `Delay`, `stereoenhancercontrols`, `waveshapercontrols`, `bassboostercontrols`).
 - **External plugin formats (LV2 / LADSPA / VST)**:
-  - **Completed in `v0.4.0` (LV2 & LADSPA CLI)**: `list-instruments`/`list-effects` (`--include-lv2`, `--include-ladspa`, `--all`, `-q`), `describe-plugin lv2:<uri>` / `ladspa:<file>:<plugin>` with `plugin_key:` YAML snippets, `plugin_key:` round-trip on instrument tracks and presets, and `validate --strict` validation of sub-plugin port keys.
+  - **Completed in `v0.4.0`–`v0.5.0` (LV2 & LADSPA CLI + CAPS)**: `list-instruments`/`list-effects` (`--include-lv2`, `--include-ladspa`, `--all`, `-q`), `describe-plugin lv2:<uri>` / `ladspa:<file>:<plugin>` with `plugin_key:` YAML snippets, `plugin_key:` round-trip on instrument tracks and presets, `validate --strict` validation of sub-plugin port keys, and `LadspaEffect` (including bundled CAPS LADSPA suite) enabled in `PLUGIN_LIST`.
   - **Remaining**: extend the same introspection/binding path to VST plugins when built with `WANT_VST=ON`.
 - **Cross-instrument default gain calibration**:
-  - **Addressed in `v0.4.0` (CLI diagnostics)**: `mix-report` now emits automatic gain/headroom/phase/sustained-note warnings and supports genre targets via `--check-profile <lofi-rap|synthwave|edm|acoustic|pop>`, alongside refined polyphonic vs. monophonic `xpressive` guidance in `SKILL.md`.
+  - **Addressed in `v0.4.0`–`v0.5.0` (CLI diagnostics)**: `mix-report` measures individual stems **pre-master FX** by default (`--post-master-stems` opt-in), emits automatic gain/headroom/phase/sustained-note warnings, aligns `spectral_centroid_hz` with `spectral_rolloff_hz` on the power spectrum (`AssetIndex` v3), and supports 9 genre targets (`--check-profile lofi-rap|synthwave|edm|acoustic|pop|phonk|trap|dnb|house`).
   - **Remaining**: optional auto-gain normalization helpers at render/preview time.

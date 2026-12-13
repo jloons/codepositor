@@ -51,13 +51,17 @@ Follow the same disciplined edit-compile-test loop used in software engineering:
    codepositor theory scale "C minor" --octave 2-5
    codepositor theory chord "A7b9" --octave 3 --inversion 0
    codepositor theory progression "Cm9 Abmaj7 Fm9 Gm7" --voice-lead --range C3-G4
-   # Inspect the <genre>/<name> pattern catalog and generate GUI-compatible MIDI clip YAML
-   codepositor pattern list --genre hiphop
+   # Inspect the <genre>/<name> pattern catalog and generate GUI-compatible MIDI or automation clip YAML
+   codepositor pattern list --genre electronic
    codepositor pattern general/chords --chords "Dm9 Bbmaj7 Gm9 Am7" --bars 4 --vel 84 --strum 3 -o tracks/01_keys/clips/01_chords.yaml
    codepositor pattern electronic/rolling-bass --chords "Cm9 Abmaj7 Fm9 Gm7" --bars 8 --octave 2 -o tracks/02_bass/clips/01_drop.yaml
+   codepositor pattern electronic/offbeat-hats --bars 8 -o tracks/06_ohats/clips/01_drop.yaml
+   codepositor pattern electronic/buildup-roll --bars 4 --drop-gap -o tracks/07_snare/clips/01_build.yaml
+   codepositor pattern electronic/sidechain-pump --target mixer/02_bass/volume --rate 1/4 --depth 0.45 --recovery 0.75 --bars 8 -o tracks/08_sc/clips/01_pump.yaml
    codepositor pattern hiphop/boom-bap-kick --bars 4 -o tracks/05_kick/clips/01_beat.yaml
    codepositor pattern hiphop/trap-hats --bars 4 -o tracks/06_hats/clips/01_hats.yaml
    codepositor pattern hiphop/808-bass --chords "Dm9 Bbmaj7 Gm9 Am7" --bars 4 --glide -o tracks/02_bass/clips/01_808.yaml
+   codepositor pattern phonk/cowbell-groove --chords "Fm Db" --bars 4 -o tracks/03_cowbell/clips/01_lead.yaml
    ```
 4. **Edit YAML files directly**:
    - Positions use 1-based `bar:beat` (`"1:1"`, `"1:1.5"`, `"2:3"`), bars (`"4b"`), fractions (`"1/8"`, `"1/8."`, `"1/8t"`), or raw ticks (`"96t"`).
@@ -76,15 +80,15 @@ Follow the same disciplined edit-compile-test loop used in software engineering:
    codepositor render . --bars 5-8 --preroll 1b --tracks 01_synth -o /tmp/preview.wav
    codepositor analyze /tmp/preview.wav
 
-   # One-command parallel master + per-track stem report with automatic mix/phase warnings & genre profile check
-   codepositor mix-report . --bars 5-8 --preroll 1b --check-profile lofi-rap
+   # One-command parallel master + pre-master FX per-track stem report with warnings & genre profile check
+   codepositor mix-report . --bars 5-8 --preroll 1b --check-profile phonk
 
    # Multi-section dynamic arc analysis (BPM auto-detected from project.yaml when inside a project)
-   codepositor analyze dist/song.wav --bars-grid 4b --check-profile lofi-rap
+   codepositor analyze dist/song.wav --bars-grid 4b --check-profile phonk
 
-   # Full song build (wav, flac, ogg, mp3) or parallel uniform-length slug-named per-track stems
+   # Full song build (wav, flac, ogg, mp3) or parallel uniform-length stems (add --bypass-master-fx for clean DAW stems)
    codepositor render . -o dist/song.wav
-   codepositor render . --stems -o dist/stems/
+   codepositor render . --stems --bypass-master-fx -o dist/stems/
    ```
 
 ---
@@ -128,9 +132,27 @@ fx_chain:
 * `reverbsc` → `ReverbSCControls` (`size`, `color`, `input_gain`, `output_gain`)
 * `delay` → `Delay` (`DelayTimeSamples`, **`FeebackAmount`** — note LMMS historical spelling without `'d'`, `LfoFrequency`, `LfoAmount`, `OutGain`)
 * `compressor` → `CompressorControls` (`threshold`, `ratio`, `attack`, `release`, `knee`, `outGain`, `inGain`, `mix` — flat `attrs:` preserve logarithmic knob scales in GUI)
+  * **Master Brickwall Limiter recipe** (LMMS defaults `compressor` to `rms: 1, peakmode: 0`, which lets peaks clip unless explicitly overridden):
+    ```yaml
+    - name: compressor
+      on: true
+      wet: 1.0
+      controls:
+        - tag: CompressorControls
+          attrs: {threshold: -1.5, ratio: 20, attack: 0.01, release: 60, knee: 0, limiter: 1, peakmode: 1, rms: 0, lookahead: 1, lookaheadLength: 5}
+    ```
 * `stereoenhancer` → `stereoenhancercontrols` (`width`)
 * `eq` → `Eq` (`HPactive`, `HPfreq`, `LPactive`, `LPfreq`, `Peak1active..Peak4active`, `Peak1freq..Peak4freq`, `Peak1gain..Peak4gain`, `Inputgain`, `Outputgain`)
-* `waveshaper` → `waveshapercontrols` | `bassbooster` → `bassboostercontrols` | `amplifier` → `AmplifierControls`
+* `waveshaper` → `waveshapercontrols` (supports declarative `curve: linear|softclip|tanh|tube|hardclip|foldback` + `drive: 0.5..10.0` compiled to `waveShape` Base64; note that editing the channel in GUI flattens `curve`/`drive` to a `waveShape` blob):
+  ```yaml
+  - name: waveshaper
+    on: true
+    wet: 1.0
+    controls:
+      - tag: waveshapercontrols
+        attrs: {inputGain: 1.4, outputGain: 0.9, curve: tanh, drive: 3.5}
+  ```
+* `bassbooster` → `bassboostercontrols` | `amplifier` → `AmplifierControls` | LADSPA/CAPS → `ladspaeffect` with `plugin_key: {file: caps, plugin: ...}` (`list-effects --include-ladspa`)
 
 ### Mixer Bus (`mixer/01_keys.yaml`)
 ```yaml
@@ -200,8 +222,8 @@ codepositor analyze-ref stems/bass.wav --from 16s --to 24s --role bass --summary
 codepositor analyze-ref stems/drums.wav --from 0:08 --to 0:16 --role drums
 codepositor analyze-ref stems/chords.wav --from 0:00 --to 0:16 --role chords
 
-# Find presets or samples whose timbre best matches a reference slice (canonical flag is --top / -n)
-codepositor match-assets stems/drums.wav --from 4.00s --to 4.35s --kind sample --category drums --top 8
+# Find presets or samples whose timbre best matches a reference slice (--top / -n or --limit / -l)
+codepositor match-assets stems/drums.wav --from 4.00s --to 4.35s --kind sample --category drums --limit 8
 
 # Import external MIDI transcription directly into a YAML clip
 codepositor import-midi transcription/melody.mid --track 02_lead --clip 01_melody
@@ -245,16 +267,16 @@ codepositor compare /tmp/lead.wav ref/lead.wav --from 0s --to 8s
 
 ## 6. Audio Engineering & Verification Targets
 
-Use `codepositor mix-report . --check-profile <lofi-rap|synthwave|edm|acoustic|pop>` and `codepositor analyze` to mix quantitatively:
+Use `codepositor mix-report . --check-profile <lofi-rap|synthwave|edm|acoustic|pop|phonk|trap|dnb|house>` and `codepositor analyze` to mix quantitatively (individual stems in `mix-report` are measured **pre-master FX** by default; pass `--post-master-stems` to include Master FX on stems):
 
-* **Headroom & Dynamics**: `clipping_samples: 0`, master `peak_db` between `-1.0` and `-3.0 dB`, `lufs_approx_db` around `-14` to `-20 dB` (lofi/jazz softer, EDM/pop louder).
+* **Headroom & Dynamics**: `clipping_samples: 0`, master `peak_db` between `-1.0` and `-3.0 dB`, `lufs_approx_db` around `-14` to `-20 dB` (lofi/jazz softer, EDM/phonk/dnb louder).
 * **Stereo Image & Phase Safety**:
   * Master `lr_correlation > 0.5`; bass/sub/kick tracks mono (`stereo_width < 0.05`); pads/keys/reverb wider (`stereo_width` `0.15–0.45`).
   * **Avoid phase cancellation (`lr_correlation < 0`)**: do not combine `stereoenhancer` with opposing `finel`/`finer` or `stphdetun` on `tripleoscillator`. Instead, detune across oscillators (`finel0: -5, finer0: -5` vs `finel1: 5, finer1: 5`), pan oscillators moderately (`pan0: -25, pan1: 25`), and add natural width via an aux `reverbsc` send.
-* **Spectral Balance (`spectral_centroid_hz`)**:
-  * Lofi / Jazz / Neo-Soul: `900 – 1600 Hz`
-  * Indie / Acoustic / R&B: `1400 – 2400 Hz`
-  * Pop / Electronic / EDM: `2000 – 3500 Hz`
+* **Spectral Balance (power-spectrum `spectral_centroid_hz`, aligned with `spectral_rolloff_hz`)**:
+  * Lofi / Trap / Phonk: `220 – 1800 Hz`
+  * Acoustic / Synthwave / House: `350 – 2100 Hz`
+  * Pop / EDM / DnB: `400 – 2600 Hz`
 * **Starting Track `vol` Guide by Instrument Engine** (prevents ~25 dB initial mix mismatches):
   * `xpressive` (polyphonic chords with normalized formulas): `vol: 45 – 75`
   * `xpressive` (monophonic / soft single-voice patch): `vol: 100 – 160`
@@ -305,7 +327,7 @@ Assets, Theory & Sound Design:
   pattern <genre>/<name>|list [options...]
                                        Generate GUI-compatible MIDI clip YAML for genre-classified patterns
   preset <save|install> ... [options...]
-                                       Save track patches as reusable .preset.yaml or install globally
+                                       Save track patches as reusable .preset.yaml (overwrites existing) or install globally
   synth "<expr>" -o <out.wav> [options...]
                                        Render mathematical / floatbeat / bytebeat expression to stereo WAV
 

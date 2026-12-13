@@ -77,15 +77,16 @@ codepositor theory progression "Dm9 G13 Cmaj9 A7b9" --voice-lead --range C3-G4
 Applies swing and deterministic timing/velocity humanization directly to a MIDI clip YAML file. Automatically detects `bpm` from the nearest parent `project.yaml` when `--bpm` is omitted.
 
 ### `codepositor pattern <genre>/<name>|list [options...]`
-Generates standard, 100% GUI-compatible MIDI clip YAML with YAML 1.1-safe quoted `bar:beat` positions:
-* `codepositor pattern list [--genre general|electronic|hiphop] [--role drums|bass|harmony|melody]` — lists the structured catalog.
+Generates standard, 100% GUI-compatible MIDI or automation clip YAML with YAML 1.1-safe quoted `bar:beat` positions:
+* `codepositor pattern list [--genre general|electronic|hiphop|phonk] [--role drums|bass|harmony|melody|automation]` — lists the structured catalog.
 * **General**: `general/chords` (supports `--strum <ticks>` and respects `--vel` directly unless `--accent` is passed), `general/arp`, `general/backbeat`, `general/hats-16th`.
-* **Electronic**: `electronic/four-on-the-floor`, `electronic/rolling-bass`.
+* **Electronic**: `electronic/four-on-the-floor`, `electronic/rolling-bass`, `electronic/offbeat-hats`, `electronic/buildup-roll` (supports `--drop-gap`), `electronic/sidechain-pump` (emits a native `kind: automation` ducking clip targeting `--target <path>` with `--depth`, `--recovery`, `--base`, `--progression`).
 * **Hip-Hop**: `hiphop/boom-bap-kick`, `hiphop/trap-hats`, `hiphop/808-bass` (supports `--glide` and `--glide-semitones <N>` for phrase-ending `detune:` slides).
-* Options: `--chords "<C1 C2 ...>"`, `--bars <N>`, `--bars-per-chord <N>`, `--rate <dur>`, `--direction <up|down|updown|random>`, `--note <pitch>`, `--octave <N>`, `--range <C3-G4>`, `--vel <N>`, `--accent <N>`, `--gate <0.1..1.0>`, `--swing <0.5..0.75>`, `--strum <ticks>`, `--glide`, `--glide-semitones <N>`, `--position <pos>`, `--name <title>`, `--seed <N>`, `-o <clip.yaml>`.
+* **Phonk**: `phonk/cowbell-groove` (syncopated 3-3-2 tresillo cowbell melody over `--chords` or `--note`).
+* Options: `--chords "<C1 C2 ...>"`, `--bars <N>`, `--bars-per-chord <N>`, `--rate <dur>`, `--direction <up|down|updown|random>`, `--note <pitch>`, `--octave <N>`, `--range <C3-G4>`, `--vel <N>`, `--accent <N>`, `--gate <0.1..1.0>`, `--swing <0.5..0.75>`, `--strum <ticks>`, `--glide`, `--glide-semitones <N>`, `--target <path>`, `--depth <0..1>`, `--recovery <0.1..1.0>`, `--base <val>`, `--progression <cubic|linear>`, `--drop-gap`, `--position <pos>`, `--name <title>`, `--seed <N>`, `-o <clip.yaml>`.
 
-### `codepositor preset save <track-slug> <name> [--project <dir>] [--global]`
-Extracts a track's instrument, parameters, sound shaping, and FX chain into a reusable `<slug>.preset.yaml` file (project-local or global user library).
+### `codepositor preset save <track-slug> <name> [--project <dir>] [--global] [--overwrite]`
+Extracts a track's instrument, parameters, sound shaping, and FX chain into a reusable `<slug>.preset.yaml` file (project-local or global user library; overwrites existing files).
 
 ### `codepositor preset install <file.preset.yaml>`
 Installs a project preset into `~/.local/share/codepositor/presets/` so it is indexed and reusable across all projects.
@@ -112,24 +113,24 @@ Renders the project headlessly ("build"):
 * Full song export (`wav`, `flac`, `ogg`, `mp3`): `codepositor render . -o dist/song.mp3`
 * Partial bar slice: `--bars <start>-<end>` (1-based inclusive, e.g. `--bars 5-8`) with optional `--preroll <bars>` (e.g. `--preroll 1b`)
 * Track filter: `--tracks <slug1,slug2>` (matches folder slugs or track names; fails clearly if none match)
-* Per-track stems: `--stems` (writes ascending slug-named files like `01_rhodes.wav` into `-o dist/stems/`, parallelized across CPU cores via `--jobs <N>`, and aligned to full project length by default via `--uniform-length`; pass `--no-uniform-length` to stop per track)
+* Per-track stems: `--stems` (writes ascending slug-named files like `01_rhodes.wav` into `-o dist/stems/`, parallelized across CPU cores via `--jobs <N>`, aligned to full project length by default via `--uniform-length`; pass `--no-uniform-length` to stop per track, and `--bypass-master-fx` to export clean pre-master stems)
 * Quality options: `-f <wav|flac|ogg|mp3>`, `-s <samplerate>`, `-b <bitrate>`, `--float`
 
-### `codepositor mix-report [dir] [--bars START-END] [--preroll 1b] [--jobs N] [--check-profile <profile>]`
-Renders master mix + per-track stems in parallel in one command and returns a compact mixing report with master metrics, per-track metrics (`slug`, `peak_db`, `lufs_approx_db`, `clipping_samples`, `centroid_hz`, `stereo_width`, `lr_correlation`, `silent`), automatic objective warnings (clipping, negative phase correlation, wide low-end stems, hot/quiet stem gain hints, and sustained notes triggered prior to `--bars` preroll), and optional genre target verification (`--check-profile lofi-rap|synthwave|edm|acoustic|pop`).
+### `codepositor mix-report [dir] [--bars START-END] [--preroll 1b] [--jobs N] [--post-master-stems] [--check-profile <profile>]`
+Renders master mix (with Master FX chain) + per-track stems (**pre-master FX** by default; pass `--post-master-stems` to include Master FX on stems) in parallel in one command and returns a compact mixing report with master metrics, per-track metrics (`slug`, `peak_db`, `lufs_approx_db`, `clipping_samples`, `centroid_hz`, `stereo_width`, `lr_correlation`, `silent`), automatic objective warnings (clipping, negative phase correlation, wide low-end stems, hot/quiet stem gain hints, and sustained notes triggered prior to `--bars` preroll), and optional genre target verification (`--check-profile lofi-rap|synthwave|edm|acoustic|pop|phonk|trap|dnb|house`).
 
 ### `codepositor analyze <audio|dir> [--from <T>] [--to <T>] [--bpm <N>] [--sections R1,R2,...] [--bars-grid 4b] [--check-profile <profile>]`
-Outputs loudness (`peak_db`, `rms_db`, `lufs_approx_db`), clipping, silence detection, 7-band EQ (`sub`..`air`), spectral centroid/rolloff, stereo width/correlation, attack/decay/tail decay, modulation periodicity, detected pitch, inferred acoustic tags, and optional `--check-profile` evaluation. Pass `--sections 0-9.4,9.4-28.2,...` or `--bars-grid 4b` (BPM auto-detected from `project.yaml` when inside a project) to inspect the full song dynamic arc in a single command.
+Outputs loudness (`peak_db`, `rms_db`, `lufs_approx_db`), clipping, silence detection, 7-band EQ (`sub`..`air`), power-spectrum centroid/rolloff, stereo width/correlation, attack/decay/tail decay, modulation periodicity, detected pitch, inferred acoustic tags, and optional `--check-profile` evaluation. Pass `--sections 0-9.4,9.4-28.2,...` or `--bars-grid 4b` (BPM auto-detected from `project.yaml`; trailing partial windows are labeled as `(tail, Xs)`) to inspect the full song dynamic arc in a single command.
 
 ### `codepositor analyze-ref <audio> [--role auto|melody|bass|drums|chords] [--from <T>] [--to <T>] [--bpm <N>] [--summary] [--max-events 64] [--full]`
 Extracts musical structure + FX profile from a reference audio clip or external Level-B stem:
-* Estimated BPM, key, global chromagram, and `drum_summary` hit counts by band.
+* Estimated BPM (`null` for short one-shots `< 2s`), key (`null` for drum/short non-tonal one-shots), global chromagram, and `drum_summary` hit counts by band.
 * Event lists (`extracted_notes`, `drum_hits`) default to a cap of `--max-events 64` (pass `--summary` for overview only, or `--full` for all events).
 * `melody`/`bass`: YIN monophonic pitch tracking → candidate note sequence.
 * `drums`: 3-band (`kick`/`snare`/`hihat`) rhythm hit list.
 * `chords`: bar-windowed chord progression timeline.
 
-### `codepositor match-assets <audio> [--kind sample|preset] [--category <cat>] [--from <T>] [--to <T>] [--top <N>]`
+### `codepositor match-assets <audio> [--kind sample|preset] [--category <cat>] [--from <T>] [--to <T>] [--top <N>|--limit <N>]`
 Ranks assets from the merged 3-tier index by acoustic timbre similarity over active audio frames.
 
 ### `codepositor compare <candidate.wav> <reference.wav> [--from <T>] [--to <T>] [--ref-from <T>] [--ref-to <T>]`
