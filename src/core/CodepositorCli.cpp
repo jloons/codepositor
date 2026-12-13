@@ -430,6 +430,12 @@ const std::vector<CommandSpec>& commandRegistry()
 				{"--strum", "", "<ticks>", "Chord strum offset in ticks per voice for general/chords (+/-)"},
 				{"--glide", "", "", "Enable pitch-bend glides on phrase endings for hiphop/808-bass"},
 				{"--glide-semitones", "", "<N>", "Glide target semitones for hiphop/808-bass (default: +12)"},
+				{"--target", "", "<path>", "Semantic automation target for electronic/sidechain-pump (e.g. mixer/02_bass/volume)"},
+				{"--depth", "", "<0..1>", "Ducking depth ratio for electronic/sidechain-pump (default: 0.45)"},
+				{"--recovery", "", "<0.1..1.0>", "Recovery fraction of step for electronic/sidechain-pump (default: 0.75)"},
+				{"--base", "", "<val>", "Resting automation value for electronic/sidechain-pump (default: 1.0)"},
+				{"--progression", "", "<cubic|linear>", "Automation curve mode for electronic/sidechain-pump (default: cubic)"},
+				{"--drop-gap", "", "", "Mute final beat before drop in electronic/buildup-roll"},
 				{"--position", "", "<pos>", "Clip start position (default: \"1:1\")"},
 				{"--name", "", "<title>", "Clip name"},
 				{"--seed", "", "<N>", "PRNG seed for random/trap-hats rolls (default: 42)"},
@@ -437,8 +443,10 @@ const std::vector<CommandSpec>& commandRegistry()
 			}, 1,
 			"Catalog (run `codepositor pattern list` for structured YAML):\n"
 			"  general/chords, general/arp, general/backbeat, general/hats-16th\n"
-			"  electronic/four-on-the-floor, electronic/rolling-bass\n"
-			"  hiphop/boom-bap-kick, hiphop/trap-hats, hiphop/808-bass"},
+			"  electronic/four-on-the-floor, electronic/rolling-bass, electronic/offbeat-hats,\n"
+			"  electronic/buildup-roll, electronic/sidechain-pump\n"
+			"  hiphop/boom-bap-kick, hiphop/trap-hats, hiphop/808-bass\n"
+			"  phonk/cowbell-groove"},
 		{"preset", "Assets, Theory & Sound Design",
 			"codepositor preset <save|install> ... [options...]",
 			"Save track patches as reusable .preset.yaml (overwrites existing) or install globally",
@@ -3357,6 +3365,12 @@ int CodepositorCli::cmdPattern(const QStringList& rawArgs)
 	const QString strumStr = takeOptionValue(args, QStringLiteral("--strum"));
 	const bool glideFlag = takeFlag(args, QStringLiteral("--glide"));
 	const QString glideSemiStr = takeOptionValue(args, QStringLiteral("--glide-semitones"));
+	const QString targetStr = takeOptionValue(args, QStringLiteral("--target"));
+	const QString depthStr = takeOptionValue(args, QStringLiteral("--depth"));
+	const QString recoveryStr = takeOptionValue(args, QStringLiteral("--recovery"));
+	const QString baseStr = takeOptionValue(args, QStringLiteral("--base"));
+	const QString progStr = takeOptionValue(args, QStringLiteral("--progression")).trimmed().toLower();
+	const bool dropGapFlag = takeFlag(args, QStringLiteral("--drop-gap"));
 	const QString posStr = takeOptionValue(args, QStringLiteral("--position"));
 	const QString nameStr = takeOptionValue(args, QStringLiteral("--name"));
 	const QString seedStr = takeOptionValue(args, QStringLiteral("--seed"));
@@ -3378,9 +3392,13 @@ int CodepositorCli::cmdPattern(const QStringList& rawArgs)
 		{"general/hats-16th", "general", "drums", "1/16", "16th-note (or --rate) hi-hat groove with accents"},
 		{"electronic/four-on-the-floor", "electronic", "drums", "1/4", "Quarter-note kick pattern on beats 1, 2, 3, 4"},
 		{"electronic/rolling-bass", "electronic", "bass", "1/16", "Root-note driving bassline across chord progression"},
+		{"electronic/offbeat-hats", "electronic", "drums", "1/4", "House/EDM open hi-hat hits on offbeats (1:1.5, 1:2.5, 1:3.5, 1:4.5)"},
+		{"electronic/buildup-roll", "electronic", "drums", "1/4", "Accelerating 1/4->1/8->1/16->1/32 drum roll with crescendo & optional --drop-gap"},
+		{"electronic/sidechain-pump", "electronic", "automation", "1/4", "Rhythmic ducking automation clip (kind: automation) for sidechain pumping"},
 		{"hiphop/boom-bap-kick", "hiphop", "drums", "1/16", "Syncopated 2-bar boom-bap kick pattern with pickups & default swing"},
 		{"hiphop/trap-hats", "hiphop", "drums", "1/8", "Trap hi-hat groove with deterministic 1/32 rolls & triplets"},
-		{"hiphop/808-bass", "hiphop", "bass", "1/8", "Root-note 808 sub bassline with optional --glide pitch bends"}
+		{"hiphop/808-bass", "hiphop", "bass", "1/8", "Root-note 808 sub bassline with optional --glide pitch bends"},
+		{"phonk/cowbell-groove", "phonk", "melody", "1/16", "Syncopated 3-3-2 tresillo cowbell lead groove over chords or key"}
 	};
 
 	if (args.isEmpty())
@@ -3717,6 +3735,173 @@ int CodepositorCli::cmdPattern(const QStringList& rawArgs)
 					generated.push_back({swingShift(slotStart, eighth), key,
 						std::max<tick_t>(4, static_cast<tick_t>(std::llround(eighth * gate))), vel, {}});
 				}
+			}
+		}
+	}
+	else if (ptype == QStringLiteral("electronic/sidechain-pump"))
+	{
+		if (targetStr.trimmed().isEmpty())
+		{
+			QTextStream err(stderr);
+			err << "Error: electronic/sidechain-pump requires --target <semantic-path> "
+				<< "(e.g. --target mixer/02_808_bass_bus/volume)\n";
+			return EXIT_FAILURE;
+		}
+		const tick_t step = std::max<tick_t>(12,
+			MusicalNotation::parseDuration(rateStr.isEmpty() ? QStringLiteral("1/4") : rateStr, sig).value_or(48));
+		const double depth = std::clamp(depthStr.isEmpty() ? 0.45 : depthStr.toDouble(), 0.0, 1.0);
+		const double recovery = std::clamp(recoveryStr.isEmpty() ? 0.75 : recoveryStr.toDouble(), 0.1, 1.0);
+		const double baseVal = baseStr.isEmpty() ? 1.0 : baseStr.toDouble();
+		const double duckVal = baseVal * (1.0 - depth);
+		const QString progression = (progStr == QStringLiteral("linear") || progStr == QStringLiteral("discrete"))
+			? progStr : QStringLiteral("cubic");
+
+		YAML::Node clip(YAML::NodeType::Map);
+		clip["name"] = toStd(clipName);
+		clip["kind"] = "automation";
+		clip["position"] = toStd(clipPos);
+		clip["length"] = toStd(QStringLiteral("%1b").arg(totalBars));
+		clip["progression"] = toStd(progression);
+
+		YAML::Node targets(YAML::NodeType::Sequence);
+		targets.push_back(toStd(targetStr.trimmed()));
+		clip["targets"] = targets;
+
+		YAML::Node pts(YAML::NodeType::Sequence);
+		auto addPoint = [&](tick_t tickPos, double val)
+		{
+			YAML::Node pt(YAML::NodeType::Map);
+			pt.SetStyle(YAML::EmitterStyle::Flow);
+			pt["at"] = toStd(MusicalNotation::formatPosition(tickPos, sig));
+			pt["value"] = round4(val);
+			pts.push_back(pt);
+		};
+
+		const tick_t recTicks = std::clamp<tick_t>(
+			static_cast<tick_t>(std::llround(step * recovery)), 3, std::max<tick_t>(3, step - 3));
+		for (tick_t t = 0; t < totalTicks; t += step)
+		{
+			addPoint(t, duckVal);
+			if (t + recTicks < totalTicks)
+			{
+				addPoint(t + recTicks, baseVal);
+			}
+			// Hold resting value until right before the next ducking transient
+			if (t + step < totalTicks && recTicks < step - 3)
+			{
+				addPoint(t + step - 2, baseVal);
+			}
+		}
+		clip["points"] = pts;
+
+		if (!outPath.isEmpty())
+		{
+			QDir().mkpath(QFileInfo(outPath).absolutePath());
+			QFile f(outPath);
+			if (!f.open(QIODevice::WriteOnly | QIODevice::Text))
+			{
+				QTextStream err(stderr);
+				err << "Error: cannot write pattern clip to " << outPath << "\n";
+				return EXIT_FAILURE;
+			}
+			f.write(ProjectYamlFormat::serializeOutput(clip, OutputFormat::Yaml).toUtf8());
+			f.close();
+
+			YAML::Node res(YAML::NodeType::Map);
+			res["status"] = "ok";
+			res["pattern"] = toStd(ptype);
+			res["kind"] = "automation";
+			res["target"] = toStd(targetStr.trimmed());
+			res["output"] = toStd(outPath);
+			res["bars"] = totalBars;
+			res["points"] = static_cast<int>(pts.size());
+			writeOut(res, fmt);
+			return EXIT_SUCCESS;
+		}
+		writeOut(clip, fmt);
+		return EXIT_SUCCESS;
+	}
+	else if (ptype == QStringLiteral("electronic/offbeat-hats"))
+	{
+		const int key = MusicalNotation::parseNote(noteStr.isEmpty() ? QStringLiteral("C4") : noteStr).value_or(60);
+		const tick_t beat = DefaultTicksPerBar / 4; // 48 ticks
+		const tick_t halfBeat = beat / 2;           // 24 ticks
+		const tick_t dur = std::max<tick_t>(6, static_cast<tick_t>(std::llround(halfBeat * gate)));
+		for (tick_t t = halfBeat; t < totalTicks; t += beat)
+		{
+			const tick_t inBar = t % DefaultTicksPerBar;
+			const int vel = (inBar == halfBeat || inBar == beat * 2 + halfBeat) ? accentVel : baseVel;
+			generated.push_back({swingShift(t, halfBeat), key, dur, vel, {}});
+		}
+	}
+	else if (ptype == QStringLiteral("electronic/buildup-roll"))
+	{
+		const int key = MusicalNotation::parseNote(noteStr.isEmpty() ? QStringLiteral("C4") : noteStr).value_or(60);
+		const tick_t beat = DefaultTicksPerBar / 4; // 48 ticks
+		const tick_t endLimit = dropGapFlag ? std::max<tick_t>(0, totalTicks - beat) : totalTicks;
+		const int startVel = std::max(1, baseVel - 35);
+		tick_t t = 0;
+		while (t < endLimit)
+		{
+			const double frac = totalTicks > 0 ? static_cast<double>(t) / static_cast<double>(totalTicks) : 0.0;
+			tick_t step = beat; // 1/4
+			if (totalBars == 1)
+			{
+				if (frac < 0.5) { step = DefaultTicksPerBar / 8; }
+				else if (frac < 0.75) { step = DefaultTicksPerBar / 16; }
+				else { step = DefaultTicksPerBar / 32; }
+			}
+			else if (totalBars == 2)
+			{
+				if (frac < 0.5) { step = DefaultTicksPerBar / 8; }
+				else if (frac < 0.75) { step = DefaultTicksPerBar / 16; }
+				else { step = DefaultTicksPerBar / 32; }
+			}
+			else
+			{
+				if (frac < 0.25) { step = DefaultTicksPerBar / 4; }
+				else if (frac < 0.50) { step = DefaultTicksPerBar / 8; }
+				else if (frac < 0.75) { step = DefaultTicksPerBar / 16; }
+				else { step = DefaultTicksPerBar / 32; }
+			}
+			const tick_t dur = std::max<tick_t>(3, static_cast<tick_t>(std::llround(step * std::min(gate, 0.8))));
+			const int vel = std::clamp(
+				static_cast<int>(std::lround(startVel + frac * (accentVel - startVel))), 1, 200);
+			generated.push_back({t, key, dur, vel, {}});
+			t += step;
+		}
+	}
+	else if (ptype == QStringLiteral("phonk/cowbell-groove"))
+	{
+		const int leadOct = octStr.isEmpty() ? 4 : std::clamp(octStr.toInt(), 2, 7);
+		const int defaultKey = MusicalNotation::parseNote(noteStr.isEmpty() ? QStringLiteral("G#4") : noteStr).value_or(68);
+		const tick_t sixteenth = DefaultTicksPerBar / 16; // 12 ticks
+		// Classic 3-3-2 tresillo cowbell syncopation per half-bar: (16th offset, length in 16ths, chordToneIdx, accent)
+		struct CowbellHit { int step16; int len16; int toneIdx; bool accent; };
+		const std::vector<CowbellHit> barHits = {
+			{0, 3, 0, true},  {3, 3, 2, false}, {6, 2, 1, false},
+			{8, 3, 0, true},  {11, 3, 2, false}, {14, 2, 0, false}
+		};
+		for (int bar = 0; bar < totalBars; ++bar)
+		{
+			const tick_t barStart = static_cast<tick_t>(bar) * DefaultTicksPerBar;
+			for (const auto& h : barHits)
+			{
+				const tick_t pos = barStart + static_cast<tick_t>(h.step16) * sixteenth;
+				const tick_t dur = std::max<tick_t>(6, static_cast<tick_t>(std::llround(h.len16 * sixteenth * gate)));
+				int key = defaultKey;
+				if (!prog.empty())
+				{
+					const auto& notes = prog[chordIndexAtTick(pos)].midiNotes;
+					if (!notes.empty())
+					{
+						const int picked = notes[static_cast<std::size_t>(h.toneIdx) % notes.size()];
+						const int pc = ((picked % 12) + 12) % 12;
+						key = (leadOct + 1) * 12 + pc;
+					}
+				}
+				const int vel = h.accent ? accentVel : baseVel;
+				generated.push_back({swingShift(pos, sixteenth), key, dur, vel, {}});
 			}
 		}
 	}

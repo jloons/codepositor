@@ -586,6 +586,45 @@ private slots:
 		const YamlCompileResult badCurveRes = ProjectYamlFormat::compileProject(projDir, false);
 		QVERIFY(!badCurveRes.ok);
 	}
+
+	void sidechainAutomationClipCompilation()
+	{
+		using namespace lmms;
+
+		QTemporaryDir tmp;
+		QVERIFY(tmp.isValid());
+		const QString projDir = tmp.filePath(QStringLiteral("sc_demo"));
+		QVERIFY(ProjectYamlFormat::scaffoldProject(projDir, QStringLiteral("SC Demo"), QStringLiteral("electronic")));
+
+		QVERIFY(QDir(projDir).mkpath(QStringLiteral("tracks/05_sidechain/clips")));
+		QFile scTrack(QDir(projDir).filePath(QStringLiteral("tracks/05_sidechain/track.yaml")));
+		QVERIFY(scTrack.open(QIODevice::WriteOnly | QIODevice::Text));
+		scTrack.write("name: Sidechain\ntype: automation\n");
+		scTrack.close();
+
+		QFile scClip(QDir(projDir).filePath(QStringLiteral("tracks/05_sidechain/clips/01_pump.yaml")));
+		QVERIFY(scClip.open(QIODevice::WriteOnly | QIODevice::Text));
+		scClip.write(
+			"name: electronic/sidechain-pump\n"
+			"kind: automation\n"
+			"position: \"1:1\"\n"
+			"length: \"1b\"\n"
+			"progression: cubic\n"
+			"targets:\n"
+			"  - mixer/02_bass/volume\n"
+			"points:\n"
+			"  - {at: \"1:1\", value: 0.55}\n"
+			"  - {at: \"1:1.75\", value: 1}\n"
+			"  - {at: \"1:2\", value: 0.55}\n"
+			"  - {at: \"1:2.75\", value: 1}\n");
+		scClip.close();
+
+		const YamlCompileResult res = ProjectYamlFormat::compileProject(projDir, false);
+		QVERIFY2(res.ok, "Sidechain automation clip failed to compile");
+		QDomDocument doc;
+		QVERIFY(doc.setContent(res.compiledXml));
+		QVERIFY(doc.elementsByTagName(QStringLiteral("automationclip")).count() >= 1);
+	}
 };
 
 QTEST_GUILESS_MAIN(ProjectYamlFormatTest)
