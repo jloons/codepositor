@@ -50,7 +50,22 @@ _codepositor()
 			;;
 		pattern)
 			# shellcheck disable=SC2207
-			COMPREPLY=( $(compgen -W "rolling-bass arp chords four-on-the-floor backbeat hats-16th" -- "${cur}") )
+			COMPREPLY=( $(compgen -W "list general/chords general/arp general/backbeat general/hats-16th electronic/four-on-the-floor electronic/rolling-bass hiphop/boom-bap-kick hiphop/trap-hats hiphop/808-bass" -- "${cur}") )
+			return 0
+			;;
+		--template|-t)
+			# shellcheck disable=SC2207
+			COMPREPLY=( $(compgen -W "basic electronic hiphop acoustic" -- "${cur}") )
+			return 0
+			;;
+		--check-profile)
+			# shellcheck disable=SC2207
+			COMPREPLY=( $(compgen -W "lofi-rap synthwave edm acoustic pop" -- "${cur}") )
+			return 0
+			;;
+		--genre)
+			# shellcheck disable=SC2207
+			COMPREPLY=( $(compgen -W "general electronic hiphop" -- "${cur}") )
 			return 0
 			;;
 		preset)

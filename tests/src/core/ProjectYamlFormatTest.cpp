@@ -23,6 +23,7 @@
  */
 
 #include "AutomationClip.h"
+#include "CodepositorCli.h"
 #include "Engine.h"
 #include "ProjectYamlFormat.h"
 #include "Song.h"
@@ -428,6 +429,96 @@ private slots:
 			if (d.message.contains(QStringLiteral("Unresolved automation target"))) { sawUnresolved = true; }
 		}
 		QVERIFY(sawUnresolved);
+	}
+
+	void testV040CliHelpAndSkillParity()
+	{
+		using namespace lmms;
+		const QString skill = ProjectYamlFormat::defaultAgentSkillText();
+		QVERIFY(!skill.isEmpty());
+		QVERIFY(skill.contains(QStringLiteral("sustain:")));
+		QVERIFY(!skill.contains(QStringLiteral("sust:")));
+		QVERIFY(skill.contains(QStringLiteral("LfoFrequency")));
+		QVERIFY(!skill.contains(QStringLiteral("LfoTime")));
+
+		const QString fullHelp = CodepositorCli::formatGlobalHelp();
+		const int usageIdx = fullHelp.indexOf(QStringLiteral("Usage:"));
+		QVERIFY(usageIdx >= 0);
+		const QString canonicalUsageBlock = fullHelp.mid(usageIdx).trimmed();
+
+		const int beginIdx = skill.indexOf(QStringLiteral("<!-- BEGIN CLI_HELP -->"));
+		const int endIdx = skill.indexOf(QStringLiteral("<!-- END CLI_HELP -->"));
+		QVERIFY(beginIdx >= 0);
+		QVERIFY(endIdx > beginIdx);
+		const QString skillHelpSection = skill.mid(beginIdx, endIdx - beginIdx);
+		QVERIFY2(skillHelpSection.contains(canonicalUsageBlock),
+			"data/agent/SKILL.md CLI help block is out of sync with CodepositorCli::formatGlobalHelp()");
+	}
+
+	void testV040TemplatesQuotingAndEldataTarget()
+	{
+		using namespace lmms;
+		QTemporaryDir tmp;
+		QVERIFY(tmp.isValid());
+		const QString projDir = tmp.filePath(QStringLiteral("hiphop_demo"));
+
+		// Unknown template must fail cleanly
+		QString err;
+		QVERIFY(!ProjectYamlFormat::scaffoldProject(projDir, QStringLiteral("Demo"), QStringLiteral("invalid_tpl"), &err));
+		QVERIFY(err.contains(QStringLiteral("Unknown project template")));
+
+		// Electronic template scaffolds and compiles cleanly with YAML 1.1 quoted bar:beat
+		const QString elecDir = tmp.filePath(QStringLiteral("elec_demo"));
+		QVERIFY(ProjectYamlFormat::scaffoldProject(elecDir, QStringLiteral("Elec Demo"), QStringLiteral("electronic"), &err));
+		const YamlCompileResult compiled = ProjectYamlFormat::compileProject(elecDir, false);
+		QVERIFY2(compiled.ok, "Electronic template failed to compile");
+
+		QFile clipFile(QDir(elecDir).filePath(QStringLiteral("tracks/01_kick/clips/01_beat.yaml")));
+		QVERIFY(clipFile.open(QIODevice::ReadOnly | QIODevice::Text));
+		const QString clipText = QString::fromUtf8(clipFile.readAll());
+		QVERIFY(clipText.contains(QStringLiteral("position: \"1:1\"")));
+		QVERIFY(clipText.contains(QStringLiteral("at: \"1:1\"")));
+
+		// Rename mixer 4 display name so filename (04_reverb_aux) differs from slug(name) (04_dark_hall)
+		QFile m4(QDir(elecDir).filePath(QStringLiteral("mixer/04_reverb_aux.yaml")));
+		QVERIFY(m4.open(QIODevice::WriteOnly | QIODevice::Text));
+		m4.write("index: 4\nname: Dark Hall\nvolume: 0.7\nsends:\n  - {channel: 0, amount: 1.0}\n");
+		m4.close();
+
+		// Automation clip referencing mixer filename alias must compile cleanly
+		QVERIFY(QDir(elecDir).mkpath(QStringLiteral("tracks/04_auto/clips")));
+		QFile autoTrack(QDir(elecDir).filePath(QStringLiteral("tracks/04_auto/track.yaml")));
+		QVERIFY(autoTrack.open(QIODevice::WriteOnly | QIODevice::Text));
+		autoTrack.write("name: Auto\ntype: automation\n");
+		autoTrack.close();
+
+		QFile autoClip(QDir(elecDir).filePath(QStringLiteral("tracks/04_auto/clips/01_mix.yaml")));
+		QVERIFY(autoClip.open(QIODevice::WriteOnly | QIODevice::Text));
+		autoClip.write(
+			"name: Aux Vol\nkind: automation\nposition: \"1:1\"\nlength: \"2b\"\n"
+			"targets:\n  - \"mixer/04_reverb_aux/volume\"\n"
+			"points:\n  - {at: \"1:1\", value: 0.5}\n  - {at: \"2:1\", value: 0.8}\n");
+		autoClip.close();
+
+		const YamlCompileResult okAlias = ProjectYamlFormat::compileProject(elecDir, false);
+		QVERIFY2(okAlias.ok, "Mixer YAML filename alias failed to compile");
+
+		// Invalid eldata/elvol/sust target must fail with 'sustain' hint
+		QVERIFY(autoClip.open(QIODevice::WriteOnly | QIODevice::Text));
+		autoClip.write(
+			"name: Bad Sust\nkind: automation\nposition: \"1:1\"\nlength: \"2b\"\n"
+			"targets:\n  - \"tracks/02_bass/eldata/elvol/sust\"\n"
+			"points:\n  - {at: \"1:1\", value: 0.5}\n");
+		autoClip.close();
+
+		const YamlCompileResult badSust = ProjectYamlFormat::compileProject(elecDir, false);
+		QVERIFY(!badSust.ok);
+		bool sawSustainHint = false;
+		for (const auto& d : badSust.diagnostics)
+		{
+			if (d.message.contains(QStringLiteral("did you mean 'sustain'?"))) { sawSustainHint = true; }
+		}
+		QVERIFY(sawSustainHint);
 	}
 };
 

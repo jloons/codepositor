@@ -3452,9 +3452,10 @@ bool ProjectYamlFormat::writeMidiClipYaml(const QString& clipFilePath, const QSt
 bool ProjectYamlFormat::scaffoldProject(const QString& projectDir, const QString& projectName,
 	const QString& templateName, QString* errorOut)
 {
-	const QString tmpl = templateName.trimmed().isEmpty()
+	QString tmpl = templateName.trimmed().isEmpty()
 		? QStringLiteral("basic")
 		: templateName.trimmed().toLower();
+	if (tmpl == QStringLiteral("default")) { tmpl = QStringLiteral("basic"); }
 	if (tmpl != QStringLiteral("basic") && tmpl != QStringLiteral("electronic")
 		&& tmpl != QStringLiteral("hiphop") && tmpl != QStringLiteral("acoustic"))
 	{

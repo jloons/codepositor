@@ -5,6 +5,24 @@ All notable changes to **Codepositor** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-13
+
+### Added
+- **CLI Single Source of Truth (`CommandSpec`) & Embedded `SKILL.md`**: All 24 subcommands now generate `codepositor --help`, `codepositor <cmd> --help`, `codepositor help <cmd>`, and `codepositor help --all` / `--help-all` from a single declarative registry. Argument validation now supports `--opt=value`, reports all unknown/incomplete options in one pass with Levenshtein `did you mean` suggestions, and rejects unexpected extra positional arguments. `data/agent/SKILL.md` is embedded into the binary via Qt resources (`:/SKILL.md`) so `codepositor init` and `import` always emit the exact canonical skill document (removing the duplicated fallback copy).
+- **LV2 & LADSPA CLI Discovery, Introspection & Validation**: Added `--include-lv2`, `--include-ladspa`, `--all`, and `-q/--query` to `list-instruments` / `list-effects`; added `lv2:<uri-or-name>` and `ladspa:<file>:<plugin>` support in `describe-plugin` (emitting ready-to-paste `plugin_key:` YAML snippets); added `plugin_key:` round-trip serialization on instrument tracks and presets; and extended `validate --strict` to instantiate and verify sub-plugin ports.
+- **Genre-Classified Pattern Catalog (`codepositor pattern <genre>/<name>`)**: Reorganized patterns into `general/chords`, `general/arp`, `general/backbeat`, `general/hats-16th`, `electronic/four-on-the-floor`, `electronic/rolling-bass`, and added new hip-hop generators (`hiphop/boom-bap-kick`, `hiphop/trap-hats`, `hiphop/808-bass` with `--glide` / `--glide-semitones`), `pattern list [--genre] [--role]`, and `--strum <ticks>` on `general/chords`.
+- **Project Scaffolding Templates (`codepositor init --template`)**: Implemented `basic`, `electronic`, `hiphop`, and `acoustic` templates with pre-wired mixer buses, bus compression, aux reverb sends, and starter tracks.
+- **Mix Diagnostics & Genre Profiles (`mix-report` / `analyze --check-profile`)**: Added automatic objective mix warnings in `mix-report` (clipping, negative L/R phase correlation, wide low-end stems, hot/quiet stem gain suggestions, and sustained notes triggered before `--bars` preroll) plus `--check-profile <lofi-rap|synthwave|edm|acoustic|pop>` on both `mix-report` and `analyze`.
+
+### Changed
+- **Default Container Workspace Mount**: `containers/codepositor-container.sh` now defaults to `$(xdg-user-dir DOCUMENTS)/codepositor/projects` (fallback: `$HOME/Documents/codepositor/projects`), matching native and 0install Codepositor installations.
+- **`list-targets` Substring Filtering & Mixer Filename Aliases**: `codepositor list-targets [dir] [filter]` now performs case-insensitive substring matching on both target paths and labels (e.g., `list-targets . fcut`, `list-targets . sends`), and compiler/strict validation now accepts `mixer/*.yaml` filenames as channel aliases alongside `<index>_<slug(name)>` and numeric indexes.
+
+### Fixed
+- **`elvol` `sustain` & `delay` `LfoFrequency` Discrepancies + Full Strict Validation**: Corrected `sust` → `sustain` and `LfoTime` → `LfoFrequency` across `SKILL.md` and `codepositor schema`; extended `validate --strict` to validate `eldata.attrs`, `elvol`/`elcut`/`elres` attributes (with fuzzy Levenshtein suggestions and explicit warning on legacy inverted `sus`), `eldata/<env>/<attr>` automation targets, `presets/*.preset.yaml`, and `--file <path> --strict` (also fixing relative path resolution in `ProjectYamlFormat::compileFile`).
+- **`general/chords --vel` & YAML 1.1 `bar:beat` Quoting**: `general/chords` now honors `--vel` directly unless `--accent` is explicitly specified; `emitYaml()` automatically double-quotes sexagesimal-like `bar:beat` strings (`"1:1"`, `"1:1.5"`) for full compatibility with external YAML 1.1 parsers (such as PyYAML).
+- **Remaining 32-Bit Float Noise**: Applied clean 4-decimal rounding across `inspect`, `describe-plugin` (`default_params` and `--yaml-snippet`), and mixer/FX/automation serialization in `ProjectYamlFormat`.
+
 ## [0.3.0] - 2026-12-12
 
 ### Added

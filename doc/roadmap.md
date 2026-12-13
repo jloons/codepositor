@@ -70,5 +70,9 @@ Items to refine when expanding the GUI live-sync engine:
 - **Legacy upstream LMMS XML quirks**:
   - `Delay` effect uses `FeebackAmount` (missing the `'d'`) as its serialized XML attribute name.
   - Native effect control tags have inconsistent casing (`ReverbSCControls`, `CompressorControls`, `Eq`, `Delay`, `stereoenhancercontrols`, `waveshapercontrols`, `bassboostercontrols`).
-- **External plugin formats (LV2 / LADSPA / VST)**: Extend `describe-plugin`, `validate --strict`, and `list-targets` to introspect and bind semantic automation paths uniformly for LV2/LADSPA/VST port controls alongside native LMMS plugins.
-- **Cross-instrument default gain calibration**: Instruments have wide default loudness disparities (`xpressive` outputs significantly quieter than `audiofileprocessor` normalized samples or `tripleoscillator`); consider optional metering or normalized preview helpers.
+- **External plugin formats (LV2 / LADSPA / VST)**:
+  - **Completed in `v0.4.0` (LV2 & LADSPA CLI)**: `list-instruments`/`list-effects` (`--include-lv2`, `--include-ladspa`, `--all`, `-q`), `describe-plugin lv2:<uri>` / `ladspa:<file>:<plugin>` with `plugin_key:` YAML snippets, `plugin_key:` round-trip on instrument tracks and presets, and `validate --strict` validation of sub-plugin port keys.
+  - **Remaining**: extend the same introspection/binding path to VST plugins when built with `WANT_VST=ON`.
+- **Cross-instrument default gain calibration**:
+  - **Addressed in `v0.4.0` (CLI diagnostics)**: `mix-report` now emits automatic gain/headroom/phase/sustained-note warnings and supports genre targets via `--check-profile <lofi-rap|synthwave|edm|acoustic|pop>`, alongside refined polyphonic vs. monophonic `xpressive` guidance in `SKILL.md`.
+  - **Remaining**: optional auto-gain normalization helpers at render/preview time.

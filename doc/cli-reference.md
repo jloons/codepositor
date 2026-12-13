@@ -3,15 +3,15 @@
 The `codepositor` binary is a headless command-line interface designed for both humans and AI coding agents.
 
 * **Default output format**: Compact YAML (low token footprint, consistent with project files).
-* **Global flags**: `--format yaml|json`, `--json`, `--verbose` (routes internal LMMS/Qt/LV2/PERFLOG logs to `stderr`), `-h`/`--help` (supported uniformly on every subcommand).
+* **Global flags**: `--format yaml|json`, `--json`, `--verbose` (routes internal LMMS/Qt/LV2/PERFLOG logs to `stderr`), `-h`/`--help` (supported uniformly on every subcommand, plus `codepositor help <cmd>` and `codepositor help --all` / `--help-all` generated from a single `CommandSpec` source of truth). `--opt=value` syntax is supported and unknown/incomplete flags report fuzzy `did you mean` suggestions.
 * **Exit codes**: `0` on success, non-zero on validation/usage/runtime error.
 
 ---
 
 ## Project Lifecycle
 
-### `codepositor init <dir> [--name <name>] [--template <name>]`
-Creates a new YAML project directory containing `project.yaml`, `mixer/00_master.yaml`, a starter synth track + clip, `presets/`, `samples/`, `blobs/`, `.gitignore`, and `SKILL.md`.
+### `codepositor init <dir> [--name <name>] [--template basic|electronic|hiphop|acoustic]`
+Creates a new YAML project directory containing `project.yaml`, `mixer/00_master.yaml` (plus genre-ready mixer buses and aux reverb when using `--template electronic|hiphop|acoustic`), starter track(s), `presets/`, `samples/`, `blobs/`, `.gitignore`, and the canonical embedded `SKILL.md`.
 
 ### `codepositor open [dir]`
 Launches the desktop GUI (`codepositor-studio`) on the specified project directory.
@@ -26,7 +26,7 @@ Parses a Standard MIDI File (SMF Type 0 or 1) and writes a clean YAML clip into 
 Runs the 2-stage granular YAML compiler:
 * With `--file <path>`: Stage 1 unit compilation & validation on a single file with `file:line:column` diagnostics.
 * Without `--file`: Full Stage 1 + Stage 2 cross-file link validation (unique slugs, presets, blobs, sample paths, mixer channels & send-cycle detection, and optional `key` harmonic warnings pointing to the exact clip file and out-of-scale notes).
-* With `--strict`: Additionally verifies that all referenced instruments and effects are installed, validates every `params:` key and effect `controls[].tag`/`attrs` key against live plugin schemas (with case-insensitive suggestions), and promotes missing mixer channels to errors.
+* With `--strict`: Additionally verifies that all referenced instruments and effects (including LV2/LADSPA sub-plugins via `plugin_key:`) are installed, validates every `params:` key, `eldata` / `elvol` / `elcut` / `elres` attribute, `presets/*.preset.yaml`, and effect `controls[].tag`/`attrs` key against live plugin schemas (with fuzzy Levenshtein/prefix suggestions), and promotes missing mixer channels to errors. Works both project-wide and with `--file <path> --strict`.
 
 ### `codepositor inspect [dir]`
 Prints a compact overview of BPM, time signature, key, length in bars, tracks (slug, instrument, mixer channel, clip/note counts), mixer channels + FX, and local samples/presets.
@@ -54,14 +54,16 @@ Queries the merged 3-tier index (`project` > `user` > `factory`):
 * `--include-unavailable` — include presets for plugins not compiled in the current build (excluded by default).
 * `--limit <n>` — max results (default: 25).
 
-### `codepositor list-instruments` / `list-effects` / `list-samples [--query <text>]`
-Fast listing of installed instruments, audio effects, and available samples.
+### `codepositor list-instruments` / `list-effects` / `list-samples`
+* `list-instruments [--include-lv2] [--include-ladspa] [--all] [-q <text>]`
+* `list-effects [--include-lv2] [--include-ladspa] [--all] [-q <text>]`
+* `list-samples [--query <text>] [--category <cat>] [--limit 50] [--project <dir>]`
 
-### `codepositor list-targets [project-dir] [track-slug|mixer-index|project]`
-Lists all canonical automatable semantic target paths (`tracks/<slug>/eldata/fcut`, `tracks/<slug>/vol`, `tracks/<slug>/params/<param>`, `tracks/<slug>/fx/<idx>/<param>`, `mixer/<ch>/volume`, `mixer/<ch>/sends/<dest>`, `project/bpm`, etc.) with `label`, `min`, `max`, current `value`, and `scale: log` when logarithmic.
+### `codepositor list-targets [project-dir] [filter]`
+Lists all canonical automatable semantic target paths (`tracks/<slug>/eldata/fcut`, `tracks/<slug>/vol`, `tracks/<slug>/params/<param>`, `tracks/<slug>/fx/<idx>/<param>`, `mixer/<ch>/volume`, `mixer/<ch>/sends/<dest>`, `project/bpm`, etc.) with `label`, `min`, `max`, current `value`, and `scale: log` when logarithmic. `[filter]` performs case-insensitive substring matching on `target` and `label` (e.g. `list-targets . fcut`, `list-targets . sends`). Compiler targets also accept numeric mixer index aliases (`mixer/5/sends/0`) and mixer YAML filenames (`mixer/05_reverb_aux/sends/0`).
 
-### `codepositor describe-plugin <name> [name2 ...] [--full] [--yaml-snippet] [--minimal|--all]`
-Instantiates one or more instrument or audio effect plugins headlessly in a single engine session and prints `controls_tag` (for effects), `default_params` (including logarithmic child models such as `compressor`/`eq` controls, with large base64 blobs truncated unless `--full` is passed), and `controls` linked to exact `param:` keys, ranges, `scale: log`, and enum mappings. `--yaml-snippet` emits all primary controls (omitting tempo-sync bookkeeping clutter unless `--all` is passed; `--minimal` selects the top 16 prioritized controls).
+### `codepositor describe-plugin <name|lv2:URI|ladspa:PLUGIN> [name2 ...] [--full] [--yaml-snippet] [--minimal|--all]`
+Instantiates one or more native, LV2 (`lv2:<uri-or-name>`), or LADSPA (`ladspa:<file>:<plugin>`) instrument or audio effect plugins headlessly in a single engine session and prints `controls_tag`, `plugin_key` (for sub-plugins), cleanly rounded `default_params`, and `controls` linked to exact `param:` keys, ranges, `scale: log`, and enum mappings. `--yaml-snippet` emits all primary controls ready to paste into `track.yaml` or `fx_chain`.
 
 ### `codepositor theory scale|chord|progression <expr> [options...]`
 Deterministic music theory lookup with jazz/altered chord support, proper enharmonic spelling, and voice-led progressions:
@@ -74,11 +76,13 @@ codepositor theory progression "Dm9 G13 Cmaj9 A7b9" --voice-lead --range C3-G4
 ### `codepositor groove <clip.yaml> [--swing 0.62] [--grid 1/8] [--humanize-timing 8] [--humanize-vel 6] [--bpm <auto>] [--seed 42]`
 Applies swing and deterministic timing/velocity humanization directly to a MIDI clip YAML file. Automatically detects `bpm` from the nearest parent `project.yaml` when `--bpm` is omitted.
 
-### `codepositor pattern <type> [options...]`
-Generates standard, 100% GUI-compatible MIDI clip YAML (`rolling-bass`, `arp`, `chords`, `four-on-the-floor`, `backbeat`, `hats-16th`):
-* `--chords "<C1 C2 ...>"` — space-separated chords (voice-led automatically for `arp` / `chords`).
-* `--bars <N>`, `--bars-per-chord <N>`, `--rate <1/16|1/8|1/4|1b>`, `--direction <up|down|updown|random>`.
-* `--note <pitch>`, `--octave <N>`, `--range <C3-G4>`, `--vel <N>`, `--accent <N>`, `--gate <0.1..1.0>`, `--swing <0.5..0.75>`, `--position <pos>`, `--name <title>`, `-o <clip.yaml>`.
+### `codepositor pattern <genre>/<name>|list [options...]`
+Generates standard, 100% GUI-compatible MIDI clip YAML with YAML 1.1-safe quoted `bar:beat` positions:
+* `codepositor pattern list [--genre general|electronic|hiphop] [--role drums|bass|harmony|melody]` — lists the structured catalog.
+* **General**: `general/chords` (supports `--strum <ticks>` and respects `--vel` directly unless `--accent` is passed), `general/arp`, `general/backbeat`, `general/hats-16th`.
+* **Electronic**: `electronic/four-on-the-floor`, `electronic/rolling-bass`.
+* **Hip-Hop**: `hiphop/boom-bap-kick`, `hiphop/trap-hats`, `hiphop/808-bass` (supports `--glide` and `--glide-semitones <N>` for phrase-ending `detune:` slides).
+* Options: `--chords "<C1 C2 ...>"`, `--bars <N>`, `--bars-per-chord <N>`, `--rate <dur>`, `--direction <up|down|updown|random>`, `--note <pitch>`, `--octave <N>`, `--range <C3-G4>`, `--vel <N>`, `--accent <N>`, `--gate <0.1..1.0>`, `--swing <0.5..0.75>`, `--strum <ticks>`, `--glide`, `--glide-semitones <N>`, `--position <pos>`, `--name <title>`, `--seed <N>`, `-o <clip.yaml>`.
 
 ### `codepositor preset save <track-slug> <name> [--project <dir>] [--global]`
 Extracts a track's instrument, parameters, sound shaping, and FX chain into a reusable `<slug>.preset.yaml` file (project-local or global user library).
@@ -111,11 +115,11 @@ Renders the project headlessly ("build"):
 * Per-track stems: `--stems` (writes ascending slug-named files like `01_rhodes.wav` into `-o dist/stems/`, parallelized across CPU cores via `--jobs <N>`, and aligned to full project length by default via `--uniform-length`; pass `--no-uniform-length` to stop per track)
 * Quality options: `-f <wav|flac|ogg|mp3>`, `-s <samplerate>`, `-b <bitrate>`, `--float`
 
-### `codepositor mix-report [dir] [--bars START-END] [--preroll 1b] [--jobs N]`
-Renders master mix + per-track stems in parallel in one command and returns a compact mixing report with master metrics and per-track `slug`, `peak_db`, `lufs_approx_db`, `clipping_samples`, `centroid_hz`, `stereo_width`, `lr_correlation`, and `silent`.
+### `codepositor mix-report [dir] [--bars START-END] [--preroll 1b] [--jobs N] [--check-profile <profile>]`
+Renders master mix + per-track stems in parallel in one command and returns a compact mixing report with master metrics, per-track metrics (`slug`, `peak_db`, `lufs_approx_db`, `clipping_samples`, `centroid_hz`, `stereo_width`, `lr_correlation`, `silent`), automatic objective warnings (clipping, negative phase correlation, wide low-end stems, hot/quiet stem gain hints, and sustained notes triggered prior to `--bars` preroll), and optional genre target verification (`--check-profile lofi-rap|synthwave|edm|acoustic|pop`).
 
-### `codepositor analyze <audio|dir> [--from <T>] [--to <T>] [--bpm <N>] [--sections R1,R2,...] [--bars-grid 4b]`
-Outputs loudness (`peak_db`, `rms_db`, `lufs_approx_db`), clipping, silence detection, 7-band EQ (`sub`..`air`), spectral centroid/rolloff, stereo width/correlation, attack/decay/tail decay, modulation periodicity, detected pitch, and inferred acoustic tags. Pass `--sections 0-9.4,9.4-28.2,...` or `--bars-grid 4b` to inspect the full song dynamic arc in a single command.
+### `codepositor analyze <audio|dir> [--from <T>] [--to <T>] [--bpm <N>] [--sections R1,R2,...] [--bars-grid 4b] [--check-profile <profile>]`
+Outputs loudness (`peak_db`, `rms_db`, `lufs_approx_db`), clipping, silence detection, 7-band EQ (`sub`..`air`), spectral centroid/rolloff, stereo width/correlation, attack/decay/tail decay, modulation periodicity, detected pitch, inferred acoustic tags, and optional `--check-profile` evaluation. Pass `--sections 0-9.4,9.4-28.2,...` or `--bars-grid 4b` (BPM auto-detected from `project.yaml` when inside a project) to inspect the full song dynamic arc in a single command.
 
 ### `codepositor analyze-ref <audio> [--role auto|melody|bass|drums|chords] [--from <T>] [--to <T>] [--bpm <N>] [--summary] [--max-events 64] [--full]`
 Extracts musical structure + FX profile from a reference audio clip or external Level-B stem:

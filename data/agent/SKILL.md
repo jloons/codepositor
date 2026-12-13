@@ -40,42 +40,47 @@ Follow the same disciplined edit-compile-test loop used in software engineering:
    # Search merged 3-tier index (project > user > factory) by tags and acoustic properties
    codepositor search-assets --kind sample --category drums --query kick --sub-min 0.5 --decay-max 300
    codepositor search-assets --kind preset --query bass
-   codepositor list-instruments
-   codepositor list-effects
-   codepositor list-targets . 01_synth          # Discover exact automatable paths (tracks/..., mixer/..., project/...)
+   codepositor list-instruments                 # Pass --include-lv2 / --include-ladspa / --all for external plugins
+   codepositor list-effects                     # Pass --include-lv2 / --include-ladspa / --all -q <text>
+   codepositor list-targets . fcut              # Case-insensitive substring filter (e.g. fcut, sends, 01_synth)
    codepositor describe-plugin tripleoscillator reverbsc eq compressor --yaml-snippet
+   codepositor describe-plugin lv2:<uri> --yaml-snippet  # Also supports ladspa:<file>:<plugin>
    ```
-3. **Verify exact music theory, voice-leading & generate repetitive patterns**:
+3. **Verify exact music theory, voice-leading & generate genre-classified patterns**:
    ```bash
    codepositor theory scale "C minor" --octave 2-5
    codepositor theory chord "A7b9" --octave 3 --inversion 0
    codepositor theory progression "Cm9 Abmaj7 Fm9 Gm7" --voice-lead --range C3-G4
-   # Generate GUI-compatible MIDI clip YAML for repetitive patterns without writing hundreds of lines by hand
-   codepositor pattern rolling-bass --chords "Cm9 Abmaj7 Fm9 Gm7" --bars 8 --octave 2 -o tracks/02_bass/clips/01_drop.yaml
-   codepositor pattern arp --chords "Cm9 Abmaj7 Fm9 Gm7" --bars 8 --direction updown -o tracks/04_arp/clips/01_drop.yaml
-   codepositor pattern hats-16th --bars 8 --swing 0.55 -o tracks/07_hats/clips/01_drop.yaml
+   # Inspect the <genre>/<name> pattern catalog and generate GUI-compatible MIDI clip YAML
+   codepositor pattern list --genre hiphop
+   codepositor pattern general/chords --chords "Dm9 Bbmaj7 Gm9 Am7" --bars 4 --vel 84 --strum 3 -o tracks/01_keys/clips/01_chords.yaml
+   codepositor pattern electronic/rolling-bass --chords "Cm9 Abmaj7 Fm9 Gm7" --bars 8 --octave 2 -o tracks/02_bass/clips/01_drop.yaml
+   codepositor pattern hiphop/boom-bap-kick --bars 4 -o tracks/05_kick/clips/01_beat.yaml
+   codepositor pattern hiphop/trap-hats --bars 4 -o tracks/06_hats/clips/01_hats.yaml
+   codepositor pattern hiphop/808-bass --chords "Dm9 Bbmaj7 Gm9 Am7" --bars 4 --glide -o tracks/02_bass/clips/01_808.yaml
    ```
 4. **Edit YAML files directly**:
    - Positions use 1-based `bar:beat` (`"1:1"`, `"1:1.5"`, `"2:3"`), bars (`"4b"`), fractions (`"1/8"`, `"1/8."`, `"1/8t"`), or raw ticks (`"96t"`).
    - Pitches use standard note names (`C4`, `F#3`, `Bb5`).
-   - Include per-note expression (`vel`, `pan`, `detune:` pitch-bend curves) and optional declarative groove (`swing: 0.62`, `humanize_timing_ms: 8`, `humanize_vel: 6`) or bake with `codepositor groove <clip.yaml>`.
+   - Include per-note expression (`vel`, `pan`, `detune:` pitch-bend curves) and optional declarative groove (`swing: 0.62`, `humanize_timing_ms: 8`, `humanize_vel: 6`) or bake with `codepositor groove <clip.yaml> --swing 0.60 --humanize-timing 6 --humanize-vel 6` (canonical flag is `--humanize-timing`, not `--humanize-ms`).
 5. **Validate granularly & strictly**:
    ```bash
    codepositor validate . --file tracks/01_synth/clips/01_intro.yaml
-   codepositor validate . --strict        # Checks sample paths, installed plugins, param names & mixer cycles
+   codepositor validate . --file tracks/01_synth/track.yaml --strict
+   codepositor validate . --strict        # Checks plugins, params, eldata/envelopes, presets, samples & mixer cycles
    ```
    Fix all `error` diagnostics (`file:line:column`) and review optional `warning` diagnostics (e.g., exact notes outside `project.yaml`'s `key`).
 6. **Build & verify audio**:
    ```bash
-   # Fast partial render (pass --preroll 1b so sustained notes/pads/reverb tails enter the slice cleanly)
+   # Fast partial render (--tracks preserves linked automation tracks; pass --preroll 1b for sustained tails)
    codepositor render . --bars 5-8 --preroll 1b --tracks 01_synth -o /tmp/preview.wav
    codepositor analyze /tmp/preview.wav
 
-   # One-command parallel master + per-track stem loudness/clipping/EQ/stereo report (supports --preroll & --jobs)
-   codepositor mix-report . --bars 5-8 --preroll 1b
+   # One-command parallel master + per-track stem report with automatic mix/phase warnings & genre profile check
+   codepositor mix-report . --bars 5-8 --preroll 1b --check-profile lofi-rap
 
-   # Multi-section dynamic arc analysis in one command
-   codepositor analyze dist/song.wav --bars-grid 4b --bpm 102
+   # Multi-section dynamic arc analysis (BPM auto-detected from project.yaml when inside a project)
+   codepositor analyze dist/song.wav --bars-grid 4b --check-profile lofi-rap
 
    # Full song build (wav, flac, ogg, mp3) or parallel uniform-length slug-named per-track stems
    codepositor render . -o dist/song.wav
@@ -107,7 +112,7 @@ eldata:
     fres: 0.7
   children:
     - tag: elvol
-      attrs: {amt: 1, att: 0.01, hold: 0, dec: 0.4, sust: 0.6, rel: 0.35}
+      attrs: {amt: 1, att: 0.01, hold: 0, dec: 0.4, sustain: 0.6, rel: 0.35}
 fx_chain:
   enabled: true
   effects:
@@ -121,7 +126,7 @@ fx_chain:
 
 ### Native Effect Control Tags (`codepositor describe-plugin <fx> --yaml-snippet`)
 * `reverbsc` → `ReverbSCControls` (`size`, `color`, `input_gain`, `output_gain`)
-* `delay` → `Delay` (`DelayTimeSamples`, **`FeebackAmount`** — note LMMS historical spelling without `'d'`, `LfoTime`, `LfoAmount`, `OutGain`)
+* `delay` → `Delay` (`DelayTimeSamples`, **`FeebackAmount`** — note LMMS historical spelling without `'d'`, `LfoFrequency`, `LfoAmount`, `OutGain`)
 * `compressor` → `CompressorControls` (`threshold`, `ratio`, `attack`, `release`, `knee`, `outGain`, `inGain`, `mix` — flat `attrs:` preserve logarithmic knob scales in GUI)
 * `stereoenhancer` → `stereoenhancercontrols` (`width`)
 * `eq` → `Eq` (`HPactive`, `HPfreq`, `LPactive`, `LPfreq`, `Peak1active..Peak4active`, `Peak1freq..Peak4freq`, `Peak1gain..Peak4gain`, `Inputgain`, `Outputgain`)
@@ -195,7 +200,7 @@ codepositor analyze-ref stems/bass.wav --from 16s --to 24s --role bass --summary
 codepositor analyze-ref stems/drums.wav --from 0:08 --to 0:16 --role drums
 codepositor analyze-ref stems/chords.wav --from 0:00 --to 0:16 --role chords
 
-# Find presets or samples whose timbre best matches a reference slice
+# Find presets or samples whose timbre best matches a reference slice (canonical flag is --top / -n)
 codepositor match-assets stems/drums.wav --from 4.00s --to 4.35s --kind sample --category drums --top 8
 
 # Import external MIDI transcription directly into a YAML clip
@@ -240,16 +245,85 @@ codepositor compare /tmp/lead.wav ref/lead.wav --from 0s --to 8s
 
 ## 6. Audio Engineering & Verification Targets
 
-Use `codepositor mix-report .` and `codepositor analyze` to mix quantitatively:
+Use `codepositor mix-report . --check-profile <lofi-rap|synthwave|edm|acoustic|pop>` and `codepositor analyze` to mix quantitatively:
 
 * **Headroom & Dynamics**: `clipping_samples: 0`, master `peak_db` between `-1.0` and `-3.0 dB`, `lufs_approx_db` around `-14` to `-20 dB` (lofi/jazz softer, EDM/pop louder).
-* **Stereo Image**: Master `lr_correlation > 0.5`; bass/sub/kick tracks mono (`stereo_width < 0.05`); pads/keys/reverb wider (`stereo_width` `0.15–0.45`).
+* **Stereo Image & Phase Safety**:
+  * Master `lr_correlation > 0.5`; bass/sub/kick tracks mono (`stereo_width < 0.05`); pads/keys/reverb wider (`stereo_width` `0.15–0.45`).
+  * **Avoid phase cancellation (`lr_correlation < 0`)**: do not combine `stereoenhancer` with opposing `finel`/`finer` or `stphdetun` on `tripleoscillator`. Instead, detune across oscillators (`finel0: -5, finer0: -5` vs `finel1: 5, finer1: 5`), pan oscillators moderately (`pan0: -25, pan1: 25`), and add natural width via an aux `reverbsc` send.
 * **Spectral Balance (`spectral_centroid_hz`)**:
   * Lofi / Jazz / Neo-Soul: `900 – 1600 Hz`
   * Indie / Acoustic / R&B: `1400 – 2400 Hz`
   * Pop / Electronic / EDM: `2000 – 3500 Hz`
 * **Starting Track `vol` Guide by Instrument Engine** (prevents ~25 dB initial mix mismatches):
-  * `xpressive` (formula synth): `vol: 110 – 180` (quieter default output)
+  * `xpressive` (polyphonic chords with normalized formulas): `vol: 45 – 75`
+  * `xpressive` (monophonic / soft single-voice patch): `vol: 100 – 160`
   * `tripleoscillator` / `monstro`: `vol: 70 – 130`
   * `audiofileprocessor` (normalized drums/one-shots from `codepositor synth`): `vol: 30 – 65`
-* **Sustained Notes & `--bars`**: When rendering or running `mix-report` on a mid-song slice (`--bars 5-8`), long notes or ambient beds triggered before bar 5 won't sound unless you pass `--preroll 1b` (or enough bars to cover the trigger bar).
+* **Sustained Notes, Loops & Mixer Target Slugs**:
+  * Split long ambient/vinyl loop beds (`audiofileprocessor` with `looped: 1`) into `2b–4b` note blocks instead of one `24b` note so `--bars` slices and `mix-report` always trigger them cleanly without huge `--preroll`.
+  * Canonical mixer target slugs in `list-targets` derive from `<index>_<slug(name)>` (e.g. `mixer/05_dark_hall_reverb/sends/0`), and compiler targets also accept the numeric index alias (`mixer/5/sends/0`) or mixer YAML filename (`mixer/05_reverb_aux/sends/0`).
+  * `render --tracks <slug>` automatically keeps linked automation tracks active.
+
+---
+
+## 7. CLI Command Reference (Single Source of Truth)
+
+Run `codepositor help <command>` or `codepositor help --all` for full option details.
+
+<!-- BEGIN CLI_HELP -->
+```text
+Usage: codepositor <command> [options...]
+
+Project Commands:
+  init <dir> [--name <name>] [--template <name>]
+                                       Create a new YAML project directory
+  open [project-dir|project.yaml]      Launch codepositor-studio GUI on a project
+  import <project.mmp|mmpz> <target-dir>
+                                       Import a modern LMMS (1.2+) project into YAML
+  import-midi <file.mid> --track <slug> [options...]
+                                       Import a Standard MIDI File into a YAML track clip
+  validate [dir] [--file <path>] [--strict]
+                                       Validate YAML project, params, eldata, samples & mixer routing
+  inspect [dir]                        Print compact project overview (BPM, tracks, mixer, assets)
+  schema [project|track|clip|mixer|fx|preset]
+                                       Print concise YAML reference for Codepositor project files
+
+Assets, Theory & Sound Design:
+  index [--rebuild] [--project <dir>] [--factory-out <yaml>]
+                                       Build or refresh acoustic asset indexes (project/user/factory)
+  search-assets [query] [options...]   Search merged 3-tier asset index (project > user > factory)
+  list-instruments [options...]        List installed instrument plugins (native + optional LV2/LADSPA)
+  list-effects [options...]            List installed audio effect plugins (native + optional LV2/LADSPA)
+  list-samples [options...]            List available audio samples
+  list-targets [dir] [filter]          List canonical automatable semantic target paths with ranges & values
+  describe-plugin <name|lv2:URI|ladspa:PLUGIN> [name2 ...] [options...]
+                                       Inspect native, LV2 or LADSPA plugin params, controls & YAML snippet
+  theory <scale|chord|progression> "<expr>" [options...]
+                                       Compute scales, jazz/altered chords & voice-led progressions
+  groove <clip.yaml> [options...]      Apply swing and deterministic timing/velocity humanization to a MIDI clip
+  pattern <genre>/<name>|list [options...]
+                                       Generate GUI-compatible MIDI clip YAML for genre-classified patterns
+  preset <save|install> ... [options...]
+                                       Save track patches as reusable .preset.yaml or install globally
+  synth "<expr>" -o <out.wav> [options...]
+                                       Render mathematical / floatbeat / bytebeat expression to stereo WAV
+
+Build & Audio Verification:
+  render [dir] -o <out> [options...]   Export full mix, partial bar slices, or parallel uniform-length stems
+  mix-report [dir] [options...]        Render & analyze master + every track stem in parallel in one call
+  analyze <audio|dir> [options...]     Analyze loudness, 7-band EQ, stereo image, dynamics & section arc
+  analyze-ref <audio> [options...]     Extract BPM, key, rhythm hits, melody/chords & FX profile from reference audio
+  match-assets <audio> [options...]    Find closest presets/samples in the 3-tier index by timbre similarity
+  compare <candidate.wav> <reference.wav> [options...]
+                                       Diff loudness, 7-band EQ, stereo, reverb tail & dynamics (candidate - reference)
+
+Global Options:
+  --format <yaml|json>                 Output format (default: yaml)
+  --json                               Shorthand for --format json
+  --verbose                            Print internal LMMS/Qt/LV2/PERFLOG logs to stderr
+  -h, --help                           Show this help message and exit
+  --help-all, help --all               Show full help for all commands and options
+  -v, --version                        Show version information and exit
+```
+<!-- END CLI_HELP -->
