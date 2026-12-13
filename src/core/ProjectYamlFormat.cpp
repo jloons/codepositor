@@ -2250,6 +2250,11 @@ YamlCompileResult ProjectYamlFormat::compileProject(const QString& projectPath, 
 			mixerByKey[slug.toLower()] = ch;
 			const QString plain = MusicalNotation::slugify(name).toLower();
 			if (!plain.isEmpty() && mixerByKey.count(plain) == 0) { mixerByKey[plain] = ch; }
+			if (const auto fit = mixerIndexToFile.find(num); fit != mixerIndexToFile.end())
+			{
+				const QString fileSlug = QFileInfo(fit->second).completeBaseName().toLower();
+				if (!fileSlug.isEmpty() && mixerByKey.count(fileSlug) == 0) { mixerByKey[fileSlug] = ch; }
+			}
 		}
 
 		auto findEffectAt = [](const QDomElement& fxChain, int idx) -> QDomElement
@@ -4182,28 +4187,13 @@ std::vector<AutomationTargetInfo> ProjectYamlFormat::listAutomationTargets(Song*
 	std::vector<AutomationTargetInfo> results;
 	if (!song) { return results; }
 
-	const QString flt = filter.trimmed().toLower();
-	auto matchesFilter = [&](const QString& section, const QString& slugOrIdx, const QString& altIdx = QString()) -> bool
-	{
-		if (flt.isEmpty()) { return true; }
-		if (flt == section) { return true; }
-		if (slugOrIdx.toLower() == flt || slugOrIdx.toLower().contains(flt)) { return true; }
-		if (!altIdx.isEmpty() && (altIdx.toLower() == flt || (section + QLatin1Char('/') + altIdx).toLower() == flt
-			|| (section + QLatin1Char(':') + altIdx).toLower() == flt))
-		{
-			return true;
-		}
-		if ((section + QLatin1Char('/') + slugOrIdx).toLower().startsWith(flt)) { return true; }
-		return false;
-	};
+	QString flt = filter.trimmed().toLower();
+	if (flt.startsWith(QStringLiteral("mixer:"))) { flt.replace(5, 1, QLatin1Char('/')); }
 
 	// 1. Project master targets
-	if (flt.isEmpty() || flt == QStringLiteral("project") || flt.startsWith(QStringLiteral("project/")))
-	{
-		pushTargetInfo(results, QStringLiteral("project/bpm"), &song->tempoModel());
-		pushTargetInfo(results, QStringLiteral("project/master_volume"), &song->masterVolumeModel());
-		pushTargetInfo(results, QStringLiteral("project/master_pitch"), &song->masterPitchModel());
-	}
+	pushTargetInfo(results, QStringLiteral("project/bpm"), &song->tempoModel());
+	pushTargetInfo(results, QStringLiteral("project/master_volume"), &song->masterVolumeModel());
+	pushTargetInfo(results, QStringLiteral("project/master_pitch"), &song->masterPitchModel());
 
 	// 2. Tracks
 	const auto& tracks = song->tracks();
@@ -4216,11 +4206,6 @@ std::vector<AutomationTargetInfo> ProjectYamlFormat::listAutomationTargets(Song*
 			: QStringLiteral("%1_%2")
 				.arg(static_cast<int>(i + 1), 2, 10, QLatin1Char('0'))
 				.arg(MusicalNotation::slugify(tr->name(), QStringLiteral("track")));
-
-		if (!matchesFilter(QStringLiteral("tracks"), slug, MusicalNotation::slugify(tr->name())))
-		{
-			continue;
-		}
 
 		const QString tPrefix = QStringLiteral("tracks/") + slug;
 		if (auto* it = dynamic_cast<InstrumentTrack*>(tr))
@@ -4287,10 +4272,6 @@ std::vector<AutomationTargetInfo> ProjectYamlFormat::listAutomationTargets(Song*
 			const QString slug = QStringLiteral("%1_%2")
 				.arg(i, 2, 10, QLatin1Char('0'))
 				.arg(MusicalNotation::slugify(ch->m_name, QStringLiteral("channel")));
-			if (!matchesFilter(QStringLiteral("mixer"), slug, QString::number(i)))
-			{
-				continue;
-			}
 			const QString chPrefix = QStringLiteral("mixer/") + slug;
 			pushTargetInfo(results, chPrefix + QStringLiteral("/volume"), &ch->m_volumeModel);
 			pushTargetInfo(results, chPrefix + QStringLiteral("/muted"), &ch->m_muteModel);
@@ -4306,6 +4287,37 @@ std::vector<AutomationTargetInfo> ProjectYamlFormat::listAutomationTargets(Song*
 			}
 			appendFxChainTargets(results, &ch->m_fxChain, chPrefix);
 		}
+	}
+
+	if (!flt.isEmpty())
+	{
+		std::vector<AutomationTargetInfo> filtered;
+		filtered.reserve(results.size());
+		bool okIdx = false;
+		const int idxFilter = flt.toInt(&okIdx);
+		const QString paddedIdx = okIdx ? QStringLiteral("mixer/%1_").arg(idxFilter, 2, 10, QLatin1Char('0')) : QString();
+		for (auto& info : results)
+		{
+			const QString tLow = info.target.toLower();
+			const QString lLow = info.label.toLower();
+			bool hit = tLow.contains(flt) || lLow.contains(flt);
+			if (!hit && !paddedIdx.isEmpty() && tLow.startsWith(paddedIdx)) { hit = true; }
+			if (!hit && flt.startsWith(QStringLiteral("mixer/")))
+			{
+				const QStringList fp = flt.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+				if (fp.size() >= 2)
+				{
+					bool okM = false;
+					const int mIdx = fp[1].toInt(&okM);
+					if (okM && tLow.startsWith(QStringLiteral("mixer/%1_").arg(mIdx, 2, 10, QLatin1Char('0'))))
+					{
+						hit = (fp.size() == 2) || tLow.contains(fp.mid(2).join(QLatin1Char('/')));
+					}
+				}
+			}
+			if (hit) { filtered.push_back(std::move(info)); }
+		}
+		return filtered;
 	}
 
 	return results;

@@ -489,7 +489,8 @@ const std::vector<CommandSpec>& commandRegistry()
 			{
 				{"--bars", "", "<START-END>", "1-based inclusive bar slice (e.g. 5-8)"},
 				{"--preroll", "", "<bars>", "Preroll bars before --bars start (e.g. 1b)"},
-				{"--jobs", "-j", "<n>", "Parallel worker processes (default: auto; 1 = sequential)"}
+				{"--jobs", "-j", "<n>", "Parallel worker processes (default: auto; 1 = sequential)"},
+				{"--check-profile", "", "<profile>", "Check mix against genre targets (lofi-rap, synthwave, edm, acoustic, pop)"}
 			}, 1, nullptr},
 		{"analyze", "Build & Audio Verification",
 			"codepositor analyze <audio|dir> [options...]",
@@ -499,7 +500,8 @@ const std::vector<CommandSpec>& commandRegistry()
 				{"--to", "", "<T>", "End time"},
 				{"--bpm", "", "<N>", "Tempo for bar-based ranges (auto-detected if project.yaml is present)"},
 				{"--sections", "", "<R1,R2,...>", "Comma-separated start-end ranges (e.g. 0-9.4,9.4-28.2)"},
-				{"--bars-grid", "", "<dur>", "Slice entire audio into equal bar windows (e.g. 4b)"}
+				{"--bars-grid", "", "<dur>", "Slice entire audio into equal bar windows (e.g. 4b)"},
+				{"--check-profile", "", "<profile>", "Check audio against genre targets (lofi-rap, synthwave, edm, acoustic, pop)"}
 			}, 1, nullptr},
 		{"analyze-ref", "Build & Audio Verification",
 			"codepositor analyze-ref <audio> [options...]",
@@ -810,14 +812,169 @@ YAML::Node cleanParamScalar(const QString& val, bool fullBlobs)
 	return YAML::Node(toStd(val));
 }
 
-QString formatParamValue(const QString& val, bool fullBlobs)
+bool evaluateMixProfile(const AudioAnalysisReport& rep, const QString& profileName,
+	YAML::Node& outNode, QString& errOut)
 {
-	constexpr int MaxInlineChars = 128;
-	if (!fullBlobs && val.size() > MaxInlineChars)
+	struct MixProfileSpec
 	{
-		return QStringLiteral("<base64 blob, %1 chars; pass --full to expand>").arg(val.size());
+		const char* name;
+		double lufsMin;
+		double lufsMax;
+		double centroidMin;
+		double centroidMax;
+		double crestMin;
+		double minSubRatio;
+		double maxAirRatio;
+	};
+	static const std::vector<MixProfileSpec> profiles = {
+		{"lofi-rap",  -20.5, -13.5,  850.0, 2000.0, 6.0, 0.04, 0.18},
+		{"synthwave", -16.5,  -9.0, 1400.0, 3200.0, 5.0, 0.04, 0.28},
+		{"edm",       -15.0,  -7.5, 1800.0, 3800.0, 4.5, 0.06, 0.35},
+		{"acoustic",  -23.0, -14.0, 1100.0, 2500.0, 7.5, 0.01, 0.25},
+		{"pop",       -16.5,  -9.5, 1600.0, 3300.0, 5.5, 0.03, 0.30}
+	};
+
+	const QString low = profileName.trimmed().toLower();
+	const MixProfileSpec* spec = nullptr;
+	for (const auto& p : profiles)
+	{
+		if (low == QLatin1String(p.name)) { spec = &p; break; }
 	}
-	return val;
+	if (!spec)
+	{
+		errOut = QStringLiteral("Unknown --check-profile '%1' (expected: lofi-rap, synthwave, edm, acoustic, pop)")
+			.arg(profileName);
+		return false;
+	}
+
+	QStringList warns;
+	if (rep.isSilent)
+	{
+		warns.append(QStringLiteral("Audio is silent"));
+	}
+	else
+	{
+		if (rep.clippingSamples > 0)
+		{
+			warns.append(QStringLiteral("Clipping detected: %1 sample(s)").arg(rep.clippingSamples));
+		}
+		if (rep.peakDb > -0.5f)
+		{
+			warns.append(QStringLiteral("Master peak %1 dB is hot (> -0.5 dB); leave at least -1.0 dB headroom")
+				.arg(rep.peakDb, 0, 'f', 2));
+		}
+		else if (rep.peakDb < -6.0f)
+		{
+			warns.append(QStringLiteral("Master peak %1 dB is quiet (< -6.0 dB)")
+				.arg(rep.peakDb, 0, 'f', 2));
+		}
+		if (rep.lufsApproxDb < spec->lufsMin || rep.lufsApproxDb > spec->lufsMax)
+		{
+			warns.append(QStringLiteral("Loudness %1 LUFS outside %2 target (%3..%4 LUFS)")
+				.arg(rep.lufsApproxDb, 0, 'f', 2)
+				.arg(QLatin1String(spec->name))
+				.arg(spec->lufsMin, 0, 'f', 1)
+				.arg(spec->lufsMax, 0, 'f', 1));
+		}
+		if (rep.spectralCentroidHz < spec->centroidMin || rep.spectralCentroidHz > spec->centroidMax)
+		{
+			warns.append(QStringLiteral("Spectral centroid %1 Hz outside %2 target (%3..%4 Hz)")
+				.arg(rep.spectralCentroidHz, 0, 'f', 0)
+				.arg(QLatin1String(spec->name))
+				.arg(spec->centroidMin, 0, 'f', 0)
+				.arg(spec->centroidMax, 0, 'f', 0));
+		}
+		if (rep.lrCorrelation < 0.5f)
+		{
+			warns.append(QStringLiteral("Master L/R correlation %1 < 0.50 (phase cancellation risk in mono)")
+				.arg(rep.lrCorrelation, 0, 'f', 2));
+		}
+		if (rep.crestFactorDb < spec->crestMin)
+		{
+			warns.append(QStringLiteral("Crest factor %1 dB < %2 dB (over-compressed for %3)")
+				.arg(rep.crestFactorDb, 0, 'f', 2)
+				.arg(spec->crestMin, 0, 'f', 1)
+				.arg(QLatin1String(spec->name)));
+		}
+		if (rep.bandEnergyRatio[0] < spec->minSubRatio)
+		{
+			warns.append(QStringLiteral("Sub energy ratio %1 is low for %2 (expected >= %3)")
+				.arg(rep.bandEnergyRatio[0], 0, 'f', 3)
+				.arg(QLatin1String(spec->name))
+				.arg(spec->minSubRatio, 0, 'f', 2));
+		}
+		if (rep.bandEnergyRatio[6] > spec->maxAirRatio)
+		{
+			warns.append(QStringLiteral("High/air energy ratio %1 is bright for %2 (expected <= %3)")
+				.arg(rep.bandEnergyRatio[6], 0, 'f', 3)
+				.arg(QLatin1String(spec->name))
+				.arg(spec->maxAirRatio, 0, 'f', 2));
+		}
+	}
+
+	YAML::Node node(YAML::NodeType::Map);
+	node["profile"] = spec->name;
+	node["pass"] = warns.isEmpty();
+	YAML::Node wSeq(YAML::NodeType::Sequence);
+	for (const QString& w : warns) { wSeq.push_back(toStd(w)); }
+	node["warnings"] = wSeq;
+	outNode = node;
+	return true;
+}
+
+int parsePrerollBars(const QString& spec);
+
+std::set<QString> findTracksWithPriorSustainedNotes(const QString& projectDir,
+	const QString& barsSpec, const QString& prerollSpec)
+{
+	std::set<QString> result;
+	if (barsSpec.isEmpty() || !ProjectYamlFormat::isProjectPath(projectDir)) { return result; }
+	const QStringList bp = barsSpec.split(QLatin1Char('-'));
+	const int startBar = std::max(1, bp[0].toInt());
+	const int reqPreroll = parsePrerollBars(prerollSpec);
+	const int actualPreroll = std::min(startBar - 1, reqPreroll);
+	const tick_t sliceStartTick = static_cast<tick_t>(startBar - 1) * DefaultTicksPerBar;
+	const tick_t renderStartTick = static_cast<tick_t>(startBar - 1 - actualPreroll) * DefaultTicksPerBar;
+	if (renderStartTick <= 0) { return result; }
+
+	const YamlCompileResult compiled = ProjectYamlFormat::compileProject(projectDir, false);
+	if (!compiled.ok) { return result; }
+	QDomDocument doc;
+	if (!doc.setContent(compiled.compiledXml)) { return result; }
+
+	const QDomElement tc = doc.documentElement()
+		.firstChildElement(QStringLiteral("song"))
+		.firstChildElement(QStringLiteral("trackcontainer"));
+	int idx = 0;
+	for (QDomElement tr = tc.firstChildElement(QStringLiteral("track"));
+		!tr.isNull();
+		tr = tr.nextSiblingElement(QStringLiteral("track")), ++idx)
+	{
+		const QString slug = idx < compiled.trackSlugs.size()
+			? compiled.trackSlugs[idx]
+			: MusicalNotation::slugify(tr.attribute(QStringLiteral("name")));
+		bool hasSustained = false;
+		for (QDomElement clip = tr.firstChildElement(QStringLiteral("midiclip"));
+			!clip.isNull() && !hasSustained;
+			clip = clip.nextSiblingElement(QStringLiteral("midiclip")))
+		{
+			const tick_t clipPos = clip.attribute(QStringLiteral("pos"), QStringLiteral("0")).toInt();
+			for (QDomElement n = clip.firstChildElement(QStringLiteral("note"));
+				!n.isNull();
+				n = n.nextSiblingElement(QStringLiteral("note")))
+			{
+				const tick_t nStart = clipPos + n.attribute(QStringLiteral("pos"), QStringLiteral("0")).toInt();
+				const tick_t nLen = n.attribute(QStringLiteral("len"), QStringLiteral("12")).toInt();
+				if (nStart < renderStartTick && (nStart + nLen) > sliceStartTick)
+				{
+					hasSustained = true;
+					break;
+				}
+			}
+		}
+		if (hasSustained) { result.insert(slug); }
+	}
+	return result;
 }
 
 QStringList knownEnumForParam(const QString& pluginName, const QString& paramKey)
@@ -2041,6 +2198,7 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 					}
 					mixerFxNames[QString::number(idx)] = fxList;
 					mixerFxNames[slug.toLower()] = fxList;
+					mixerFxNames[QFileInfo(mFile).completeBaseName().toLower()] = fxList;
 				}
 			}
 			catch (...) {}
@@ -4381,8 +4539,22 @@ int CodepositorCli::cmdMixReport(const QStringList& rawArgs)
 	const QString barsSpec = takeOptionValue(args, QStringLiteral("--bars"));
 	const QString prerollSpec = takeOptionValue(args, QStringLiteral("--preroll"));
 	const QString jobsStr = takeOptionValue(args, QStringLiteral("--jobs"), QStringLiteral("-j"));
+	const QString checkProfile = takeOptionValue(args, QStringLiteral("--check-profile"));
 	if (!rejectUnknownFlags(args, QStringLiteral("mix-report"))) { return EXIT_FAILURE; }
 	const QString projectDir = args.isEmpty() ? QDir::currentPath() : args.first();
+
+	if (!checkProfile.isEmpty())
+	{
+		YAML::Node dummy;
+		QString profErr;
+		AudioAnalysisReport dummyRep;
+		if (!evaluateMixProfile(dummyRep, checkProfile, dummy, profErr))
+		{
+			QTextStream err(stderr);
+			err << "Error: " << profErr << "\n";
+			return EXIT_FAILURE;
+		}
+	}
 
 	QTemporaryDir tmpDir;
 	if (!tmpDir.isValid())
@@ -4435,6 +4607,21 @@ int CodepositorCli::cmdMixReport(const QStringList& rawArgs)
 	auto stems = masterRes.renderedStems;
 	std::sort(stems.begin(), stems.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
 
+	QStringList reportWarnings = masterRes.warnings;
+	if (masterRep.clippingSamples > 0)
+	{
+		reportWarnings.append(QStringLiteral("Master clips (%1 samples); reduce bus/master gain or add limiting")
+			.arg(masterRep.clippingSamples));
+	}
+	if (!masterRep.isSilent && masterRep.lrCorrelation < 0.5f)
+	{
+		reportWarnings.append(QStringLiteral("Master L/R correlation is %1 (< 0.50); check stereo wideners / phase cancellation")
+			.arg(masterRep.lrCorrelation, 0, 'f', 2));
+	}
+
+	const std::set<QString> priorSustainedTracks = findTracksWithPriorSustainedNotes(projectDir, barsSpec, prerollSpec);
+	static const QRegularExpression lowEndSlugRe(QStringLiteral("(kick|bass|sub|808)"), QRegularExpression::CaseInsensitiveOption);
+
 	YAML::Node trackSeq(YAML::NodeType::Sequence);
 	for (const auto& [slug, wavPath] : stems)
 	{
@@ -4451,15 +4638,62 @@ int CodepositorCli::cmdMixReport(const QStringList& rawArgs)
 			tn["centroid_hz"] = round2(rep.spectralCentroidHz);
 			tn["stereo_width"] = round2(rep.stereoWidth);
 			tn["lr_correlation"] = round2(rep.lrCorrelation);
+
+			if (rep.isSilent)
+			{
+				if (priorSustainedTracks.count(slug) > 0)
+				{
+					reportWarnings.append(QStringLiteral("Track '%1' is silent in --bars %2 but has sustained note(s) triggered before preroll; split long loops into 2b-4b blocks or increase --preroll")
+						.arg(slug, barsSpec));
+				}
+			}
+			else
+			{
+				if (rep.clippingSamples > 0)
+				{
+					reportWarnings.append(QStringLiteral("Track '%1' clips (%2 samples, peak %3 dB); lower track vol or bus gain")
+						.arg(slug).arg(rep.clippingSamples).arg(rep.peakDb, 0, 'f', 2));
+				}
+				else if (rep.peakDb > -1.0f)
+				{
+					reportWarnings.append(QStringLiteral("Track '%1' is hot (peak %2 dB); consider reducing vol by ~%3 dB")
+						.arg(slug).arg(rep.peakDb, 0, 'f', 2).arg(rep.peakDb + 3.0f, 0, 'f', 1));
+				}
+				if (rep.lrCorrelation < 0.0f)
+				{
+					reportWarnings.append(QStringLiteral("Track '%1' has negative L/R correlation (%2); reduce stereoenhancer width or opposing L/R detune")
+						.arg(slug).arg(rep.lrCorrelation, 0, 'f', 2));
+				}
+				if (lowEndSlugRe.match(slug).hasMatch() && rep.stereoWidth > 0.05f)
+				{
+					reportWarnings.append(QStringLiteral("Low-end track '%1' has stereo_width %2 (> 0.05); keep kick/bass/sub mono")
+						.arg(slug).arg(rep.stereoWidth, 0, 'f', 2));
+				}
+				if (!masterRep.isSilent && rep.lufsApproxDb < masterRep.lufsApproxDb - 22.0f)
+				{
+					reportWarnings.append(QStringLiteral("Track '%1' is very quiet (%2 LUFS vs master %3 LUFS); consider raising vol")
+						.arg(slug).arg(rep.lufsApproxDb, 0, 'f', 1).arg(masterRep.lufsApproxDb, 0, 'f', 1));
+				}
+			}
 		}
 		trackSeq.push_back(tn);
 	}
 	out["tracks"] = trackSeq;
 
-	if (!masterRes.warnings.isEmpty())
+	if (!checkProfile.isEmpty())
+	{
+		YAML::Node profNode;
+		QString profErr;
+		if (evaluateMixProfile(masterRep, checkProfile, profNode, profErr))
+		{
+			out["profile_check"] = profNode;
+		}
+	}
+
+	if (!reportWarnings.isEmpty())
 	{
 		YAML::Node w(YAML::NodeType::Sequence);
-		for (const QString& msg : masterRes.warnings) { w.push_back(toStd(msg)); }
+		for (const QString& msg : reportWarnings) { w.push_back(toStd(msg)); }
 		out["warnings"] = w;
 	}
 
@@ -4482,6 +4716,7 @@ int CodepositorCli::cmdAnalyze(const QStringList& rawArgs)
 	const QString bpmStr = takeOptionValue(args, QStringLiteral("--bpm"));
 	const QString sectionsStr = takeOptionValue(args, QStringLiteral("--sections"));
 	const QString barsGridStr = takeOptionValue(args, QStringLiteral("--bars-grid"));
+	const QString checkProfile = takeOptionValue(args, QStringLiteral("--check-profile"));
 	if (!rejectUnknownFlags(args, QStringLiteral("analyze"))) { return EXIT_FAILURE; }
 
 	if (args.isEmpty())
@@ -4581,6 +4816,19 @@ int CodepositorCli::cmdAnalyze(const QStringList& rawArgs)
 		}
 		out["bars_grid_bpm"] = round2(effBpm);
 		out["sections"] = secSeq;
+	}
+
+	if (!checkProfile.isEmpty())
+	{
+		YAML::Node profNode;
+		QString profErr;
+		if (!evaluateMixProfile(rep, checkProfile, profNode, profErr))
+		{
+			QTextStream err(stderr);
+			err << "Error: " << profErr << "\n";
+			return EXIT_FAILURE;
+		}
+		out["profile_check"] = profNode;
 	}
 
 	writeOut(out, fmt);
