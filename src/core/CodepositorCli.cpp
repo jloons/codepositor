@@ -495,7 +495,7 @@ const std::vector<CommandSpec>& commandRegistry()
 				{"--preroll", "", "<bars>", "Preroll bars before --bars start (e.g. 1b)"},
 				{"--jobs", "-j", "<n>", "Parallel worker processes (default: auto; 1 = sequential)"},
 				{"--post-master-stems", "", "", "Include Master FX chain when measuring individual track stems (default: pre-master)"},
-				{"--check-profile", "", "<profile>", "Check mix against genre targets (lofi-rap, synthwave, edm, acoustic, pop)"}
+				{"--check-profile", "", "<profile>", "Check mix against genre targets (lofi-rap, synthwave, edm, acoustic, pop, phonk, trap, dnb, house)"}
 			}, 1, nullptr},
 		{"analyze", "Build & Audio Verification",
 			"codepositor analyze <audio|dir> [options...]",
@@ -506,7 +506,7 @@ const std::vector<CommandSpec>& commandRegistry()
 				{"--bpm", "", "<N>", "Tempo for bar-based ranges (auto-detected if project.yaml is present)"},
 				{"--sections", "", "<R1,R2,...>", "Comma-separated start-end ranges (e.g. 0-9.4,9.4-28.2)"},
 				{"--bars-grid", "", "<dur>", "Slice entire audio into equal bar windows (e.g. 4b)"},
-				{"--check-profile", "", "<profile>", "Check audio against genre targets (lofi-rap, synthwave, edm, acoustic, pop)"}
+				{"--check-profile", "", "<profile>", "Check audio against genre targets (lofi-rap, synthwave, edm, acoustic, pop, phonk, trap, dnb, house)"}
 			}, 1, nullptr},
 		{"analyze-ref", "Build & Audio Verification",
 			"codepositor analyze-ref <audio> [options...]",
@@ -833,11 +833,15 @@ bool evaluateMixProfile(const AudioAnalysisReport& rep, const QString& profileNa
 		double maxAirRatio;
 	};
 	static const std::vector<MixProfileSpec> profiles = {
-		{"lofi-rap",  -20.5, -13.5,  850.0, 2000.0, 6.0, 0.04, 0.18},
-		{"synthwave", -16.5,  -9.0, 1400.0, 3200.0, 5.0, 0.04, 0.28},
-		{"edm",       -15.0,  -7.5, 1800.0, 3800.0, 4.5, 0.06, 0.35},
-		{"acoustic",  -23.0, -14.0, 1100.0, 2500.0, 7.5, 0.01, 0.25},
-		{"pop",       -16.5,  -9.5, 1600.0, 3300.0, 5.5, 0.03, 0.30}
+		{"lofi-rap",  -20.5, -13.5, 220.0, 1200.0, 6.0, 0.04, 0.18},
+		{"synthwave", -16.5,  -9.0, 350.0, 2100.0, 5.0, 0.04, 0.28},
+		{"edm",       -15.0,  -7.5, 400.0, 2400.0, 4.5, 0.06, 0.35},
+		{"acoustic",  -23.0, -14.0, 350.0, 1900.0, 7.5, 0.01, 0.25},
+		{"pop",       -16.5,  -9.5, 450.0, 2300.0, 5.5, 0.03, 0.30},
+		{"phonk",     -14.5,  -6.5, 250.0, 1800.0, 3.5, 0.10, 0.35},
+		{"trap",      -15.5,  -7.5, 220.0, 1700.0, 4.0, 0.10, 0.35},
+		{"dnb",       -14.0,  -6.5, 450.0, 2600.0, 4.0, 0.07, 0.38},
+		{"house",     -15.0,  -7.5, 350.0, 2100.0, 4.5, 0.06, 0.35}
 	};
 
 	const QString low = profileName.trimmed().toLower();
@@ -848,7 +852,7 @@ bool evaluateMixProfile(const AudioAnalysisReport& rep, const QString& profileNa
 	}
 	if (!spec)
 	{
-		errOut = QStringLiteral("Unknown --check-profile '%1' (expected: lofi-rap, synthwave, edm, acoustic, pop)")
+		errOut = QStringLiteral("Unknown --check-profile '%1' (expected: lofi-rap, synthwave, edm, acoustic, pop, phonk, trap, dnb, house)")
 			.arg(profileName);
 		return false;
 	}
@@ -4943,7 +4947,25 @@ int CodepositorCli::cmdAnalyze(const QStringList& rawArgs)
 		for (double t = 0.0; t + 0.05 < rep.durationSec; t += windowSec, barCursor += stepBars)
 		{
 			const double tEnd = std::min(static_cast<double>(rep.durationSec), t + windowSec);
-			const QString label = QStringLiteral("bars %1-%2").arg(barCursor).arg(barCursor + stepBars - 1);
+			const double actualDur = tEnd - t;
+			QString label;
+			if (actualDur < windowSec * 0.90)
+			{
+				const int partialBars = std::max(1, static_cast<int>(std::ceil(actualDur / secPerBar)));
+				if (partialBars <= 1)
+				{
+					label = QStringLiteral("bars %1 (tail, %2s)").arg(barCursor).arg(actualDur, 0, 'f', 1);
+				}
+				else
+				{
+					label = QStringLiteral("bars %1-%2 (partial, %3s)")
+						.arg(barCursor).arg(barCursor + partialBars - 1).arg(actualDur, 0, 'f', 1);
+				}
+			}
+			else
+			{
+				label = QStringLiteral("bars %1-%2").arg(barCursor).arg(barCursor + stepBars - 1);
+			}
 			secSeq.push_back(buildSectionNode(label, t, tEnd));
 		}
 		out["bars_grid_bpm"] = round2(effBpm);
@@ -5017,8 +5039,10 @@ int CodepositorCli::cmdAnalyzeRef(const QStringList& rawArgs)
 
 	YAML::Node out(YAML::NodeType::Map);
 	out["source"] = toStd(args.first());
-	out["estimated_bpm"] = round2(ref.estimatedBpm);
-	out["detected_key"] = toStd(ref.detectedKey);
+	if (ref.estimatedBpm > 0.0f) { out["estimated_bpm"] = round2(ref.estimatedBpm); }
+	else { out["estimated_bpm"] = YAML::Node(YAML::NodeType::Null); }
+	if (!ref.detectedKey.isEmpty()) { out["detected_key"] = toStd(ref.detectedKey); }
+	else { out["detected_key"] = YAML::Node(YAML::NodeType::Null); }
 	out["acoustics"] = analysisToYaml(ref.acoustics);
 
 	if (!ref.notes.empty())

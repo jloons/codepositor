@@ -77,8 +77,8 @@ std::vector<AssetEntry> readIndexFile(const QString& path, const QString& expect
 	{
 		const YAML::Node root = YAML::LoadFile(toStd(path));
 		const int fmtVer = root["format_version"] ? root["format_version"].as<int>(1) : 1;
-		// Force incremental refresh of older project caches so samples/ & presets/ prefixes are applied
-		if (expectedScope == QStringLiteral("project") && fmtVer < 2) { return entries; }
+		// Invalidate pre-v3 caches so power-spectrum spectral centroids & brightness tags are recomputed cleanly
+		if (fmtVer < 3) { return entries; }
 		const YAML::Node items = root["assets"];
 		if (!items || !items.IsSequence()) { return entries; }
 
@@ -142,7 +142,7 @@ void writeIndexFile(const QString& path, const std::vector<AssetEntry>& entries)
 {
 	QDir().mkpath(QFileInfo(path).absolutePath());
 	YAML::Node root(YAML::NodeType::Map);
-	root["format_version"] = 2;
+	root["format_version"] = 3;
 	YAML::Node items(YAML::NodeType::Sequence);
 
 	for (const auto& e : entries)

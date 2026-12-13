@@ -167,6 +167,41 @@ private slots:
 		QVERIFY(diffCmp.similarity < 0.8f);
 		QVERIFY(diffCmp.tailDecayDiffMs < 0.0f); // candidate (short sine) - reference (sustained pink) < 0
 	}
+
+	void powerSpectralCentroidAndShortOneShotRef()
+	{
+		using namespace lmms;
+
+		QTemporaryDir tmp;
+		QVERIFY(tmp.isValid());
+
+		// Bass-heavy mix (strong 55 Hz sub + quiet 12 kHz hat tone): power centroid must stay
+		// consistent with the low-end energy instead of spiking to >5 kHz like magnitude centroid did.
+		const QString bassHeavyWav = tmp.filePath("bass_heavy.wav");
+		ProceduralSynthOptions bhOpt;
+		bhOpt.expression = QStringLiteral("sin(tau*55*t)*0.75 + sin(tau*12000*t)*0.08");
+		bhOpt.durationSec = 0.6;
+		bhOpt.normalize = false;
+		QVERIFY(ProceduralSynth::renderToWav(bhOpt, bassHeavyWav).ok);
+
+		const AudioAnalysisReport bhRep = AudioAnalyzer::analyzeFile(bassHeavyWav);
+		QVERIFY2(bhRep.ok, qPrintable(bhRep.error));
+		QVERIFY2(bhRep.spectralCentroidHz < 600.0f,
+			qPrintable(QStringLiteral("Expected power centroid < 600 Hz, got %1").arg(bhRep.spectralCentroidHz)));
+
+		// Short percussive one-shot (< 2s) must not fabricate default BPM=120 or key="C major"
+		const QString kickWav = tmp.filePath("kick_oneshot.wav");
+		ProceduralSynthOptions kOpt;
+		kOpt.expression = QStringLiteral("sin(tau*(130*exp(-22*t)+48)*t)*env(0.002,0.22)");
+		kOpt.durationSec = 0.32;
+		kOpt.normalize = true;
+		QVERIFY(ProceduralSynth::renderToWav(kOpt, kickWav).ok);
+
+		const ReferenceAnalysisReport ref = AudioAnalyzer::analyzeReference(kickWav, ReferenceRole::Drums);
+		QVERIFY2(ref.ok, qPrintable(ref.error));
+		QCOMPARE(ref.estimatedBpm, 0.0f);
+		QVERIFY(ref.detectedKey.isEmpty());
+	}
 };
 
 QTEST_GUILESS_MAIN(AudioAnalyzerTest)

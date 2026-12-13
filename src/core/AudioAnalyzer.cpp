@@ -447,7 +447,6 @@ AudioAnalysisReport AudioAnalyzer::analyzeBuffer(const std::vector<SampleFrame>&
 		20.0f, 60.0f, 250.0f, 500.0f, 2000.0f, 4000.0f, 8000.0f, 20000.0f
 	};
 	std::array<double, 7> bandPower{};
-	double totalMag = 0.0;
 	double weightedFreq = 0.0;
 	double totalPow = 0.0;
 
@@ -456,9 +455,7 @@ AudioAnalysisReport AudioAnalyzer::analyzeBuffer(const std::vector<SampleFrame>&
 	{
 		const float freq = b * binHz;
 		const double p = avgPower[b];
-		const double mag = std::sqrt(p);
-		totalMag += mag;
-		weightedFreq += mag * freq;
+		weightedFreq += p * freq;
 		totalPow += p;
 
 		for (int band = 0; band < 7; ++band)
@@ -471,7 +468,7 @@ AudioAnalysisReport AudioAnalyzer::analyzeBuffer(const std::vector<SampleFrame>&
 		}
 	}
 
-	rep.spectralCentroidHz = totalMag > 1e-12 ? static_cast<float>(weightedFreq / totalMag) : 0.0f;
+	rep.spectralCentroidHz = totalPow > 1e-12 ? static_cast<float>(weightedFreq / totalPow) : 0.0f;
 
 	double accumPow = 0.0;
 	for (int b = 1; b < NumBins; ++b)
@@ -561,10 +558,10 @@ AudioAnalysisReport AudioAnalyzer::analyzeBuffer(const std::vector<SampleFrame>&
 		}
 	}
 
-	// Infer compact acoustic tags for AI search-assets
+	// Infer compact acoustic tags for AI search-assets (calibrated for power-spectrum centroid)
 	if (rep.bandEnergyRatio[0] + rep.bandEnergyRatio[1] > 0.55f) { rep.inferredTags.append(QStringLiteral("sub-heavy")); }
-	if (rep.spectralCentroidHz < 700.0f) { rep.inferredTags.append(QStringLiteral("dark")); }
-	else if (rep.spectralCentroidHz < 2200.0f) { rep.inferredTags.append(QStringLiteral("warm")); }
+	if (rep.spectralCentroidHz < 450.0f) { rep.inferredTags.append(QStringLiteral("dark")); }
+	else if (rep.spectralCentroidHz < 1600.0f) { rep.inferredTags.append(QStringLiteral("warm")); }
 	else { rep.inferredTags.append(QStringLiteral("bright")); }
 
 	if (rep.attackMs <= 15.0f && rep.crestFactorDb >= 10.0f) { rep.inferredTags.append(QStringLiteral("punchy")); }
@@ -695,13 +692,21 @@ ReferenceAnalysisReport AudioAnalyzer::analyzeReference(const QString& audioFile
 	fftwf_free(fftIn);
 	fftwf_free(fftOut);
 
-	// Normalize global chromagram & detect key
+	// Normalize global chromagram & detect key (omit for drums or short non-tonal one-shots)
 	const float maxCh = *std::max_element(out.chromagram.begin(), out.chromagram.end());
 	if (maxCh > 1e-6f)
 	{
 		for (float& v : out.chromagram) { v /= maxCh; }
 	}
-	out.detectedKey = detectKeyFromChroma(out.chromagram);
+	const bool shortNonTonal = (out.acoustics.durationSec < 1.5 && out.acoustics.harmonicity < 0.35f);
+	if (role == ReferenceRole::Drums || shortNonTonal)
+	{
+		out.detectedKey.clear();
+	}
+	else
+	{
+		out.detectedKey = detectKeyFromChroma(out.chromagram);
+	}
 
 	// Peak-pick onsets from spectral flux
 	auto pickOnsets = [&](const std::vector<float>& curve, float mult, double minGapSec) -> std::vector<std::pair<double, float>>
@@ -731,8 +736,9 @@ ReferenceAnalysisReport AudioAnalyzer::analyzeReference(const QString& audioFile
 	const auto globalOnsets = pickOnsets(flux, 1.8f, 0.06);
 	for (const auto& [tSec, _] : globalOnsets) { out.onsetsSec.push_back(tSec); }
 
-	// Estimate BPM via flux autocorrelation (60..190 BPM)
-	if (flux.size() > 32)
+	// Estimate BPM via flux autocorrelation (60..190 BPM); omit for short one-shots (< 2.0s)
+	out.estimatedBpm = 0.0f;
+	if (out.acoustics.durationSec >= 2.0 && flux.size() > 32)
 	{
 		const int minLag = std::max(1, static_cast<int>(std::lround((60.0 / 190.0) / hopSec)));
 		const int maxLag = std::min<int>(static_cast<int>(flux.size() / 2),
@@ -749,7 +755,7 @@ ReferenceAnalysisReport AudioAnalyzer::analyzeReference(const QString& audioFile
 				bestLag = lag;
 			}
 		}
-		if (bestLag > 0)
+		if (bestLag > 0 && bestCorr > 0.0)
 		{
 			out.estimatedBpm = static_cast<float>(std::round(60.0 / (bestLag * hopSec)));
 		}
