@@ -45,9 +45,9 @@ COPY . .
 
 # Optional CMake arguments (override at build time if desired)
 ARG CODEPOSITOR_VERSION=""
-ARG SKIP_SUBMODULES="doc/wiki;src/3rdparty/jack2;src/3rdparty/qt5-x11embed"
+ARG SKIP_SUBMODULES="doc/wiki;src/3rdparty/jack2;src/3rdparty/qt5-x11embed;plugins/LadspaEffect/calf/veal;plugins/LadspaEffect/cmt/cmt;plugins/LadspaEffect/swh/ladspa;plugins/LadspaEffect/tap/tap-plugins"
 ARG CMAKE_EXTRA_ARGS="-DWANT_VST=OFF -DWANT_CARLA=OFF -DWANT_SF2=OFF -DWANT_GIG=OFF -DWANT_STK=OFF -DWANT_JACK=OFF -DWANT_PORTAUDIO=OFF -DWANT_CALF=OFF -DWANT_CMT=OFF -DWANT_SWH=OFF -DWANT_TAP=OFF -DWANT_SID=OFF"
-ARG PLUGIN_LIST="TripleOscillator;Kicker;AudioFileProcessor;Xpressive;Lb302;Monstro;BitInvader;Organic;Vibed;Watsyn;Eq;Compressor;Delay;ReverbSC;BassBooster;Amplifier;StereoEnhancer;WaveShaper;PeakControllerEffect;Lv2Effect;Lv2Instrument;MidiImport;MidiExport"
+ARG PLUGIN_LIST="TripleOscillator;Kicker;AudioFileProcessor;Xpressive;Lb302;Monstro;BitInvader;Organic;Vibed;Watsyn;Eq;Compressor;Delay;ReverbSC;BassBooster;Amplifier;StereoEnhancer;WaveShaper;PeakControllerEffect;LadspaEffect;Lv2Effect;Lv2Instrument;MidiImport;MidiExport"
 
 RUN set -eux; \
 	VER_FLAG=""; \

@@ -3807,6 +3807,8 @@ int CodepositorCli::cmdListPlugins(const QString& kind, const QStringList& rawAr
 	YAML::Node list(YAML::NodeType::Sequence);
 	int lv2Available = 0;
 	int ladspaAvailable = 0;
+	bool lv2HostFound = false;
+	bool ladspaHostFound = false;
 
 	for (const Plugin::Descriptor* desc : sorted)
 	{
@@ -3831,6 +3833,8 @@ int CodepositorCli::cmdListPlugins(const QString& kind, const QStringList& rawAr
 			const QString low = dName.toLower();
 			const bool isLv2 = (low == QStringLiteral("lv2effect") || low == QStringLiteral("lv2instrument"));
 			const bool isLadspa = (low == QStringLiteral("ladspaeffect"));
+			if (isLv2) { lv2HostFound = true; }
+			if (isLadspa) { ladspaHostFound = true; }
 			if (isLv2 || isLadspa)
 			{
 				Plugin::Descriptor::SubPluginFeatures::KeyList keys;
@@ -3871,6 +3875,8 @@ int CodepositorCli::cmdListPlugins(const QString& kind, const QStringList& rawAr
 	out["count"] = static_cast<int>(list.size());
 	if (lv2Available > 0 && !includeLv2) { out["lv2_available"] = lv2Available; }
 	if (ladspaAvailable > 0 && !includeLadspa) { out["ladspa_available"] = ladspaAvailable; }
+	if (includeLv2 && !lv2HostFound) { out["lv2_host_compiled"] = false; }
+	if (includeLadspa && !ladspaHostFound && ptype == Plugin::Type::Effect) { out["ladspa_host_compiled"] = false; }
 	out["plugins"] = list;
 	if (needEngine) { Engine::destroy(); }
 	writeOut(out, fmt);
