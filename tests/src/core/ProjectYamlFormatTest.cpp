@@ -520,6 +520,72 @@ private slots:
 		}
 		QVERIFY(sawSustainHint);
 	}
+
+	void declarativeWaveShaperCurveSynthesis()
+	{
+		using namespace lmms;
+
+		QTemporaryDir tmp;
+		QVERIFY(tmp.isValid());
+		const QString projDir = tmp.filePath(QStringLiteral("ws_demo"));
+		QVERIFY(ProjectYamlFormat::scaffoldProject(projDir));
+
+		// Valid declarative curve + drive on master waveshaper
+		QFile masterFile(QDir(projDir).filePath(QStringLiteral("mixer/00_master.yaml")));
+		QVERIFY(masterFile.open(QIODevice::WriteOnly | QIODevice::Text));
+		masterFile.write(
+			"index: 0\nname: Master\nvolume: 1.0\n"
+			"fx_chain:\n  enabled: true\n  effects:\n"
+			"    - name: waveshaper\n      on: true\n      wet: 1.0\n"
+			"      controls:\n"
+			"        - tag: waveshapercontrols\n"
+			"          attrs: {inputGain: 1.5, outputGain: 0.9, curve: tanh, drive: 4.0}\n");
+		masterFile.close();
+
+		const YamlCompileResult res = ProjectYamlFormat::compileProject(projDir, false);
+		QVERIFY2(res.ok, "Declarative waveshaper curve failed to compile");
+
+		QDomDocument doc;
+		QVERIFY(doc.setContent(res.compiledXml));
+		const QDomElement ws = doc.elementsByTagName(QStringLiteral("waveshapercontrols")).at(0).toElement();
+		QVERIFY(!ws.isNull());
+		QVERIFY(!ws.hasAttribute(QStringLiteral("curve")));
+		QVERIFY(!ws.hasAttribute(QStringLiteral("drive")));
+		QVERIFY(ws.hasAttribute(QStringLiteral("waveShape")));
+
+		const QByteArray decoded = QByteArray::fromBase64(ws.attribute(QStringLiteral("waveShape")).toLatin1());
+		QCOMPARE(decoded.size(), static_cast<int>(200 * sizeof(float)));
+		const auto* lut = reinterpret_cast<const float*>(decoded.constData());
+		// tanh(4.0 * 0.5) / tanh(4.0) ~= 0.9647 (significantly boosted above linear 0.5)
+		QVERIFY(lut[99] > 0.90f && lut[99] <= 1.0f);
+		QVERIFY(std::fabs(lut[199] - 1.0f) < 1e-4f);
+
+		// Conflict: both curve and raw waveShape must error
+		QVERIFY(masterFile.open(QIODevice::WriteOnly | QIODevice::Text));
+		masterFile.write(
+			"index: 0\nname: Master\nvolume: 1.0\n"
+			"fx_chain:\n  enabled: true\n  effects:\n"
+			"    - name: waveshaper\n      on: true\n      wet: 1.0\n"
+			"      controls:\n"
+			"        - tag: waveshapercontrols\n"
+			"          attrs: {curve: softclip, waveShape: AAAA}\n");
+		masterFile.close();
+		const YamlCompileResult conflictRes = ProjectYamlFormat::compileProject(projDir, false);
+		QVERIFY(!conflictRes.ok);
+
+		// Invalid curve name must error
+		QVERIFY(masterFile.open(QIODevice::WriteOnly | QIODevice::Text));
+		masterFile.write(
+			"index: 0\nname: Master\nvolume: 1.0\n"
+			"fx_chain:\n  enabled: true\n  effects:\n"
+			"    - name: waveshaper\n      on: true\n      wet: 1.0\n"
+			"      controls:\n"
+			"        - tag: waveshapercontrols\n"
+			"          attrs: {curve: unknown_shape, drive: 2.0}\n");
+		masterFile.close();
+		const YamlCompileResult badCurveRes = ProjectYamlFormat::compileProject(projDir, false);
+		QVERIFY(!badCurveRes.ok);
+	}
 };
 
 QTEST_GUILESS_MAIN(ProjectYamlFormatTest)

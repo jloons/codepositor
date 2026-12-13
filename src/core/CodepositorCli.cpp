@@ -2106,9 +2106,14 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 					}
 					if (const YAML::Node attrs = cNode["attrs"]; attrs && attrs.IsMap() && !validAttrs.empty())
 					{
+						const bool isWaveShaper = (effName.trimmed().toLower() == QStringLiteral("waveshaper"));
 						for (const auto& kv : attrs)
 						{
 							const QString k = QString::fromStdString(kv.first.as<std::string>(""));
+							if (isWaveShaper && (k == QStringLiteral("curve") || k == QStringLiteral("drive")))
+							{
+								continue;
+							}
 							if (validAttrs.count(k) == 0)
 							{
 								const QString hint = findClosestString(k, validAttrs);

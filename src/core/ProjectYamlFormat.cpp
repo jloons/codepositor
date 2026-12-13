@@ -32,6 +32,7 @@
 #include <set>
 #include <sstream>
 
+#include <QByteArray>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -577,6 +578,77 @@ YAML::Node fxChainToYaml(const QDomElement& fxChainElem, const QString& projectD
 	return fxNode;
 }
 
+//! Synthesize a 200-sample WaveShaper lookup table (base64-encoded float[200]) from a named curve + drive.
+bool synthesizeWaveShaperBlob(const QString& rawCurve, double drive, QString& base64Out, QString& errOut)
+{
+	static const std::set<QString> validCurves = {
+		QStringLiteral("linear"), QStringLiteral("softclip"), QStringLiteral("tanh"),
+		QStringLiteral("tube"), QStringLiteral("hardclip"), QStringLiteral("foldback")
+	};
+	const QString curve = rawCurve.trimmed().toLower();
+	if (validCurves.count(curve) == 0)
+	{
+		QString best;
+		int bestDist = 3;
+		for (const QString& cand : validCurves)
+		{
+			// Simple prefix/edit hint
+			if (cand.startsWith(curve.left(2))) { best = cand; break; }
+			const int diff = std::abs(cand.size() - curve.size());
+			if (diff < bestDist) { bestDist = diff; best = cand; }
+		}
+		errOut = QStringLiteral("Unknown waveshaper curve '%1' (valid: linear, softclip, tanh, tube, hardclip, foldback)")
+			.arg(rawCurve);
+		if (!best.isEmpty()) { errOut += QStringLiteral(" (did you mean '%1'?)").arg(best); }
+		return false;
+	}
+	if (!std::isfinite(drive) || drive < 0.5 || drive > 10.0)
+	{
+		errOut = QStringLiteral("Invalid waveshaper drive '%1' (expected 0.5..10.0)").arg(drive);
+		return false;
+	}
+
+	std::array<float, 200> samples{};
+	const double tanhNorm = std::tanh(drive);
+	for (int i = 0; i < 200; ++i)
+	{
+		const double x = static_cast<double>(i + 1) / 200.0;
+		double y = x;
+		if (curve == QStringLiteral("linear"))
+		{
+			y = x;
+		}
+		else if (curve == QStringLiteral("softclip"))
+		{
+			y = ((1.0 + drive) * x) / (1.0 + drive * x);
+		}
+		else if (curve == QStringLiteral("tanh"))
+		{
+			y = tanhNorm > 1e-9 ? (std::tanh(drive * x) / tanhNorm) : x;
+		}
+		else if (curve == QStringLiteral("tube"))
+		{
+			y = 1.0 - std::pow(1.0 - x, 1.0 + 0.6 * drive);
+		}
+		else if (curve == QStringLiteral("hardclip"))
+		{
+			y = std::min(1.0, drive * x);
+		}
+		else if (curve == QStringLiteral("foldback"))
+		{
+			const double v = drive * x;
+			const double mod = std::fmod(v, 2.0);
+			y = (mod <= 1.0) ? mod : (2.0 - mod);
+		}
+		samples[static_cast<std::size_t>(i)] = static_cast<float>(std::clamp(y, 0.0, 1.0));
+	}
+
+	const QByteArray rawBytes(reinterpret_cast<const char*>(samples.data()),
+		static_cast<int>(samples.size() * sizeof(float)));
+	base64Out = QString::fromLatin1(rawBytes.toBase64());
+	return true;
+}
+
 //! Compile a YAML fx_chain back to an <fxchain> QDomElement
 QDomElement yamlToFxChainDom(const YAML::Node& fxNode, const QString& projectRoot, const QString& filePath,
 	QDomDocument& doc, std::vector<YamlDiagnostic>& diagnostics)
@@ -607,11 +679,55 @@ QDomElement yamlToFxChainDom(const YAML::Node& fxNode, const QString& projectRoo
 
 			if (const YAML::Node controls = eNode["controls"]; controls && controls.IsSequence())
 			{
+				const QString effNameLow = nodeToQString(eNode["name"]).trimmed().toLower();
 				for (const auto& cNode : controls)
 				{
 					if (!cNode.IsMap() || !cNode["tag"]) { continue; }
-					QDomElement cElem = doc.createElement(nodeToQString(cNode["tag"]));
+					const QString cTag = nodeToQString(cNode["tag"]);
+					QDomElement cElem = doc.createElement(cTag);
 					yamlToXmlElement(cNode, projectRoot, filePath, doc, cElem, diagnostics);
+
+					// Declarative waveshaper curve/drive synthesis -> canonical base64 waveShape
+					if (effNameLow == QStringLiteral("waveshaper")
+						&& cTag.compare(QStringLiteral("waveshapercontrols"), Qt::CaseInsensitive) == 0)
+					{
+						const YAML::Node attrs = cNode["attrs"];
+						const bool hasCurve = attrs && attrs.IsMap() && static_cast<bool>(attrs["curve"]);
+						const bool hasDrive = attrs && attrs.IsMap() && static_cast<bool>(attrs["drive"]);
+						const bool hasWaveShape = attrs && attrs.IsMap() && static_cast<bool>(attrs["waveShape"]);
+						if (hasCurve || hasDrive)
+						{
+							cElem.removeAttribute(QStringLiteral("curve"));
+							cElem.removeAttribute(QStringLiteral("drive"));
+							if (hasWaveShape)
+							{
+								addNodeError(diagnostics, filePath, attrs["curve"] ? attrs["curve"] : attrs["drive"],
+									QStringLiteral("waveshaper controls cannot specify both 'curve'/'drive' and raw 'waveShape'"));
+							}
+							else
+							{
+								const QString curveName = hasCurve ? nodeToQString(attrs["curve"]) : QStringLiteral("tanh");
+								double driveVal = 2.0;
+								if (hasDrive)
+								{
+									bool okD = false;
+									driveVal = nodeToQString(attrs["drive"]).toDouble(&okD);
+									if (!okD) { driveVal = -1.0; }
+								}
+								QString b64;
+								QString synthErr;
+								if (synthesizeWaveShaperBlob(curveName, driveVal, b64, synthErr))
+								{
+									cElem.setAttribute(QStringLiteral("waveShape"), b64);
+								}
+								else
+								{
+									addNodeError(diagnostics, filePath, hasCurve ? attrs["curve"] : attrs["drive"], synthErr);
+								}
+							}
+						}
+					}
+
 					eff.appendChild(cElem);
 				}
 			}
