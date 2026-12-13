@@ -408,27 +408,35 @@ const std::vector<CommandSpec>& commandRegistry()
 				{"--seed", "", "<N>", "PRNG seed (default: 42)"}
 			}, 1, nullptr},
 		{"pattern", "Assets, Theory & Sound Design",
-			"codepositor pattern <type> [options...]",
-			"Generate GUI-compatible MIDI clip YAML for repetitive patterns",
+			"codepositor pattern <genre>/<name>|list [options...]",
+			"Generate GUI-compatible MIDI clip YAML for genre-classified patterns",
 			{
+				{"--genre", "", "<genre>", "Filter `pattern list` by genre (general, electronic, hiphop)"},
+				{"--role", "", "<role>", "Filter `pattern list` by role (drums, bass, harmony, melody)"},
 				{"--chords", "", "\"<C1 C2 ...>\"", "Space-separated chords (voice-led automatically)"},
-				{"--note", "", "<pitch>", "Note for drum/pedal patterns (default: C4 drums, C2 bass)"},
+				{"--note", "", "<pitch>", "Note for drum/pedal patterns (default: C4 drums, C2/C1 bass)"},
 				{"--bars", "", "<N>", "Total length in bars (default: chord count or 4)"},
 				{"--bars-per-chord", "", "<N>", "Bars per chord (default: evenly spread)"},
 				{"--rate", "", "<dur>", "Step duration (e.g. 1/16, 1/8, 1/4, 1b)"},
 				{"--direction", "-d", "<dir>", "Arp order: up | down | updown | random"},
-				{"--octave", "", "<N>", "Base octave (default: 2 bass, 4 arp/chords)"},
+				{"--octave", "", "<N>", "Base octave (default: 1-2 bass, 4 arp/chords)"},
 				{"--range", "", "<LOW-HIGH>", "Voice-leading range (default: C3-G4)"},
 				{"--vel", "", "<1..200>", "Base velocity (default: 95)"},
-				{"--accent", "", "<1..200>", "Accent velocity (default: vel + 15)"},
+				{"--accent", "", "<1..200>", "Accent velocity (default: vel + 15; chords uses vel unless set)"},
 				{"--gate", "", "<0.1..1.0>", "Note gate ratio of step (default: 0.85)"},
-				{"--swing", "", "<0.5..0.75>", "Optional baked swing ratio (default: 0.50)"},
+				{"--swing", "", "<0.5..0.75>", "Optional baked swing ratio (default: 0.50; 0.58 for boom-bap)"},
+				{"--strum", "", "<ticks>", "Chord strum offset in ticks per voice for general/chords (+/-)"},
+				{"--glide", "", "", "Enable pitch-bend glides on phrase endings for hiphop/808-bass"},
+				{"--glide-semitones", "", "<N>", "Glide target semitones for hiphop/808-bass (default: +12)"},
 				{"--position", "", "<pos>", "Clip start position (default: \"1:1\")"},
 				{"--name", "", "<title>", "Clip name"},
-				{"--seed", "", "<N>", "PRNG seed (default: 42)"},
+				{"--seed", "", "<N>", "PRNG seed for random/trap-hats rolls (default: 42)"},
 				{"--output", "-o", "<file>", "Write clip YAML to file (stdout if omitted)"}
 			}, 1,
-			"Types: rolling-bass, arp, chords, four-on-the-floor, backbeat, hats-16th"},
+			"Catalog (run `codepositor pattern list` for structured YAML):\n"
+			"  general/chords, general/arp, general/backbeat, general/hats-16th\n"
+			"  electronic/four-on-the-floor, electronic/rolling-bass\n"
+			"  hiphop/boom-bap-kick, hiphop/trap-hats, hiphop/808-bass"},
 		{"preset", "Assets, Theory & Sound Design",
 			"codepositor preset <save|install> ... [options...]",
 			"Save track patches as reusable .preset.yaml or install globally",
@@ -777,6 +785,29 @@ void writeOut(const YAML::Node& node, OutputFormat fmt)
 {
 	QTextStream out(stdout);
 	out << ProjectYamlFormat::serializeOutput(node, fmt);
+}
+
+YAML::Node cleanParamScalar(const QString& val, bool fullBlobs)
+{
+	constexpr int MaxInlineChars = 128;
+	if (!fullBlobs && val.size() > MaxInlineChars)
+	{
+		return YAML::Node(toStd(QStringLiteral("<base64 blob, %1 chars; pass --full to expand>").arg(val.size())));
+	}
+	bool okInt = false;
+	const qlonglong iv = val.toLongLong(&okInt);
+	if (okInt && !(val.size() > 1 && val.startsWith(QLatin1Char('0'))))
+	{
+		return YAML::Node(static_cast<long long>(iv));
+	}
+	bool okDbl = false;
+	const double dv = val.toDouble(&okDbl);
+	if (okDbl && !val.isEmpty() && !(val.size() > 1 && val.startsWith(QLatin1Char('0')) && val[1] != QLatin1Char('.'))
+		&& val != QStringLiteral("inf") && val != QStringLiteral("nan"))
+	{
+		return round4(dv);
+	}
+	return YAML::Node(toStd(val));
 }
 
 QString formatParamValue(const QString& val, bool fullBlobs)
@@ -2551,7 +2582,7 @@ int CodepositorCli::cmdInspect(const QStringList& rawArgs)
 	out["bpm"] = summary.bpm;
 	out["time_signature"] = toStd(QStringLiteral("%1/%2").arg(summary.timeSigNum).arg(summary.timeSigDen));
 	if (!summary.keySignature.isEmpty()) { out["key"] = toStd(summary.keySignature); }
-	out["master_volume"] = summary.masterVolume;
+	out["master_volume"] = round4(summary.masterVolume);
 	out["length_bars"] = summary.lengthBars;
 
 	YAML::Node tracks(YAML::NodeType::Sequence);
@@ -2577,7 +2608,7 @@ int CodepositorCli::cmdInspect(const QStringList& rawArgs)
 		YAML::Node mn(YAML::NodeType::Map);
 		mn["index"] = m.index;
 		mn["name"] = toStd(m.name);
-		mn["volume"] = m.volume;
+		mn["volume"] = round4(m.volume);
 		if (m.muted) { mn["muted"] = true; }
 		if (!m.effects.isEmpty())
 		{
@@ -3026,6 +3057,8 @@ int CodepositorCli::cmdPattern(const QStringList& rawArgs)
 	}
 
 	const OutputFormat fmt = extractFormat(args);
+	const QString genreFilter = takeOptionValue(args, QStringLiteral("--genre")).trimmed().toLower();
+	const QString roleFilter = takeOptionValue(args, QStringLiteral("--role")).trimmed().toLower();
 	const QString chordsStr = takeOptionValue(args, QStringLiteral("--chords"));
 	const QString noteStr = takeOptionValue(args, QStringLiteral("--note"));
 	const QString barsStr = takeOptionValue(args, QStringLiteral("--bars"));
@@ -3038,36 +3071,94 @@ int CodepositorCli::cmdPattern(const QStringList& rawArgs)
 	const QString accentStr = takeOptionValue(args, QStringLiteral("--accent"));
 	const QString gateStr = takeOptionValue(args, QStringLiteral("--gate"));
 	const QString swingStr = takeOptionValue(args, QStringLiteral("--swing"));
+	const QString strumStr = takeOptionValue(args, QStringLiteral("--strum"));
+	const bool glideFlag = takeFlag(args, QStringLiteral("--glide"));
+	const QString glideSemiStr = takeOptionValue(args, QStringLiteral("--glide-semitones"));
 	const QString posStr = takeOptionValue(args, QStringLiteral("--position"));
 	const QString nameStr = takeOptionValue(args, QStringLiteral("--name"));
 	const QString seedStr = takeOptionValue(args, QStringLiteral("--seed"));
 	const QString outPath = takeOptionValue(args, QStringLiteral("--output"), QStringLiteral("-o"));
 	if (!rejectUnknownFlags(args, QStringLiteral("pattern"))) { return EXIT_FAILURE; }
 
+	struct PatternCatalogEntry
+	{
+		const char* id;
+		const char* genre;
+		const char* role;
+		const char* defaultRate;
+		const char* description;
+	};
+	static const std::vector<PatternCatalogEntry> catalog = {
+		{"general/chords", "general", "harmony", "1b", "Sustained or rhythmic voice-led chord progression (supports --strum)"},
+		{"general/arp", "general", "melody", "1/16", "Arpeggiated voice-led chord pattern (up/down/updown/random)"},
+		{"general/backbeat", "general", "drums", "1/4", "Snare/clap hits on beats 2 and 4"},
+		{"general/hats-16th", "general", "drums", "1/16", "16th-note (or --rate) hi-hat groove with accents"},
+		{"electronic/four-on-the-floor", "electronic", "drums", "1/4", "Quarter-note kick pattern on beats 1, 2, 3, 4"},
+		{"electronic/rolling-bass", "electronic", "bass", "1/16", "Root-note driving bassline across chord progression"},
+		{"hiphop/boom-bap-kick", "hiphop", "drums", "1/16", "Syncopated 2-bar boom-bap kick pattern with pickups & default swing"},
+		{"hiphop/trap-hats", "hiphop", "drums", "1/8", "Trap hi-hat groove with deterministic 1/32 rolls & triplets"},
+		{"hiphop/808-bass", "hiphop", "bass", "1/8", "Root-note 808 sub bassline with optional --glide pitch bends"}
+	};
+
 	if (args.isEmpty())
 	{
 		QTextStream err(stderr);
-		err << "Usage: codepositor pattern <rolling-bass|arp|chords|four-on-the-floor|backbeat|hats-16th> [options...]\n";
+		err << formatCommandHelp(QStringLiteral("pattern"));
 		return EXIT_FAILURE;
 	}
 
 	const QString ptype = args.first().trimmed().toLower();
-	if (ptype != QStringLiteral("rolling-bass") && ptype != QStringLiteral("arp")
-		&& ptype != QStringLiteral("chords") && ptype != QStringLiteral("four-on-the-floor")
-		&& ptype != QStringLiteral("backbeat") && ptype != QStringLiteral("hats-16th"))
+	if (ptype == QStringLiteral("list"))
 	{
+		YAML::Node out(YAML::NodeType::Map);
+		YAML::Node seq(YAML::NodeType::Sequence);
+		for (const auto& entry : catalog)
+		{
+			if (!genreFilter.isEmpty() && genreFilter != QLatin1String(entry.genre)) { continue; }
+			if (!roleFilter.isEmpty() && roleFilter != QLatin1String(entry.role)) { continue; }
+			YAML::Node item(YAML::NodeType::Map);
+			item["id"] = entry.id;
+			item["genre"] = entry.genre;
+			item["role"] = entry.role;
+			item["default_rate"] = entry.defaultRate;
+			item["description"] = entry.description;
+			seq.push_back(item);
+		}
+		out["count"] = static_cast<int>(seq.size());
+		out["patterns"] = seq;
+		writeOut(out, fmt);
+		return EXIT_SUCCESS;
+	}
+
+	std::set<QString> validPatterns;
+	QString suffixHint;
+	for (const auto& entry : catalog)
+	{
+		const QString id = QLatin1String(entry.id);
+		validPatterns.insert(id);
+		if (id.endsWith(QLatin1Char('/') + ptype)) { suffixHint = id; }
+	}
+	if (validPatterns.count(ptype) == 0)
+	{
+		const QString hint = !suffixHint.isEmpty() ? suffixHint : findClosestString(ptype, validPatterns);
 		QTextStream err(stderr);
-		err << "Error: unknown pattern type '" << ptype
-			<< "' (expected: rolling-bass, arp, chords, four-on-the-floor, backbeat, hats-16th)\n";
+		err << "Error: unknown pattern '" << ptype << "'";
+		if (!hint.isEmpty()) { err << " (did you mean '" << hint << "'?)"; }
+		err << ". Run 'codepositor pattern list' to view all <genre>/<name> patterns.\n";
 		return EXIT_FAILURE;
 	}
 
 	const TimeSig sig(4, 4);
 	const QStringList chordSyms = chordsStr.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
 	const int baseVel = std::clamp(velStr.isEmpty() ? 95 : velStr.toInt(), 1, 200);
-	const int accentVel = std::clamp(accentStr.isEmpty() ? (baseVel + 15) : accentStr.toInt(), 1, 200);
+	const bool accentExplicit = !accentStr.isEmpty();
+	const int accentVel = std::clamp(accentExplicit ? accentStr.toInt() : (baseVel + 15), 1, 200);
 	const double gate = std::clamp(gateStr.isEmpty() ? 0.85 : gateStr.toDouble(), 0.1, 1.0);
-	const double swing = std::clamp(swingStr.isEmpty() ? 0.5 : swingStr.toDouble(), 0.5, 0.75);
+	const double defaultSwing = (ptype == QStringLiteral("hiphop/boom-bap-kick")) ? 0.58 : 0.50;
+	const double swing = std::clamp(swingStr.isEmpty() ? defaultSwing : swingStr.toDouble(), 0.5, 0.75);
+	const int strumTicks = strumStr.isEmpty() ? 0 : std::clamp(strumStr.toInt(), -24, 24);
+	const bool enableGlide = glideFlag || !glideSemiStr.isEmpty();
+	const double glideSemitones = glideSemiStr.isEmpty() ? 12.0 : std::clamp(glideSemiStr.toDouble(), -24.0, 24.0);
 	const QString clipPos = posStr.isEmpty() ? QStringLiteral("1:1") : posStr;
 	const QString clipName = nameStr.isEmpty() ? ptype : nameStr;
 	uint32_t rng = seedStr.isEmpty() ? 42u : seedStr.toUInt();
@@ -3155,10 +3246,11 @@ int CodepositorCli::cmdPattern(const QStringList& rawArgs)
 		int midi;
 		tick_t len;
 		int vel;
+		std::vector<std::pair<tick_t, double>> detune;
 	};
 	std::vector<GenNote> generated;
 
-	if (ptype == QStringLiteral("rolling-bass"))
+	if (ptype == QStringLiteral("electronic/rolling-bass"))
 	{
 		const tick_t step = MusicalNotation::parseDuration(
 			rateStr.isEmpty() ? QStringLiteral("1/16") : rateStr, sig).value_or(12);
@@ -3180,10 +3272,10 @@ int CodepositorCli::cmdPattern(const QStringList& rawArgs)
 			const tick_t inBar = t % DefaultTicksPerBar;
 			const int vel = (inBar == 0 || inBar == DefaultTicksPerBar / 2) ? accentVel
 				: ((inBar % (DefaultTicksPerBar / 4)) == 0 ? baseVel : std::max(1, baseVel - 12));
-			generated.push_back({swingShift(t, step), key, dur, vel});
+			generated.push_back({swingShift(t, step), key, dur, vel, {}});
 		}
 	}
-	else if (ptype == QStringLiteral("arp"))
+	else if (ptype == QStringLiteral("general/arp"))
 	{
 		const tick_t step = MusicalNotation::parseDuration(
 			rateStr.isEmpty() ? QStringLiteral("1/16") : rateStr, sig).value_or(12);
@@ -3220,10 +3312,10 @@ int CodepositorCli::cmdPattern(const QStringList& rawArgs)
 			}
 
 			const int vel = ((t % (DefaultTicksPerBar / 4)) == 0) ? accentVel : baseVel;
-			generated.push_back({swingShift(t, step), key, dur, vel});
+			generated.push_back({swingShift(t, step), key, dur, vel, {}});
 		}
 	}
-	else if (ptype == QStringLiteral("chords"))
+	else if (ptype == QStringLiteral("general/chords"))
 	{
 		const tick_t step = rateStr.isEmpty()
 			? (barsPerChord > 0
@@ -3235,15 +3327,21 @@ int CodepositorCli::cmdPattern(const QStringList& rawArgs)
 
 		for (tick_t t = 0; t < totalTicks; t += step)
 		{
-			const auto& notes = prog.empty() ? fallbackChord : prog[chordIndexAtTick(t)].midiNotes;
-			const int vel = ((t % DefaultTicksPerBar) == 0) ? accentVel : baseVel;
-			for (int k : notes)
+			std::vector<int> notes = prog.empty() ? fallbackChord : prog[chordIndexAtTick(t)].midiNotes;
+			std::sort(notes.begin(), notes.end());
+			if (strumTicks < 0) { std::reverse(notes.begin(), notes.end()); }
+			const int vel = (accentExplicit && (t % DefaultTicksPerBar) == 0) ? accentVel : baseVel;
+			const int absStrum = std::abs(strumTicks);
+			for (std::size_t vi = 0; vi < notes.size(); ++vi)
 			{
-				generated.push_back({t, k, dur, vel});
+				const tick_t offset = static_cast<tick_t>(vi) * absStrum;
+				const tick_t notePos = t + offset;
+				const tick_t noteDur = std::max<tick_t>(6, dur - offset);
+				generated.push_back({notePos, notes[vi], noteDur, vel, {}});
 			}
 		}
 	}
-	else if (ptype == QStringLiteral("four-on-the-floor"))
+	else if (ptype == QStringLiteral("electronic/four-on-the-floor"))
 	{
 		const int key = MusicalNotation::parseNote(noteStr.isEmpty() ? QStringLiteral("C4") : noteStr).value_or(60);
 		const tick_t beat = DefaultTicksPerBar / 4;
@@ -3251,10 +3349,10 @@ int CodepositorCli::cmdPattern(const QStringList& rawArgs)
 		for (tick_t t = 0; t < totalTicks; t += beat)
 		{
 			const int vel = ((t % DefaultTicksPerBar) == 0) ? accentVel : baseVel;
-			generated.push_back({t, key, dur, vel});
+			generated.push_back({t, key, dur, vel, {}});
 		}
 	}
-	else if (ptype == QStringLiteral("backbeat"))
+	else if (ptype == QStringLiteral("general/backbeat"))
 	{
 		const int key = MusicalNotation::parseNote(noteStr.isEmpty() ? QStringLiteral("C4") : noteStr).value_or(60);
 		const tick_t beat = DefaultTicksPerBar / 4;
@@ -3262,11 +3360,11 @@ int CodepositorCli::cmdPattern(const QStringList& rawArgs)
 		for (int bar = 0; bar < totalBars; ++bar)
 		{
 			const tick_t barStart = static_cast<tick_t>(bar) * DefaultTicksPerBar;
-			generated.push_back({barStart + beat, key, dur, accentVel});
-			generated.push_back({barStart + beat * 3, key, dur, baseVel});
+			generated.push_back({barStart + beat, key, dur, accentVel, {}});
+			generated.push_back({barStart + beat * 3, key, dur, baseVel, {}});
 		}
 	}
-	else if (ptype == QStringLiteral("hats-16th"))
+	else if (ptype == QStringLiteral("general/hats-16th"))
 	{
 		const int key = MusicalNotation::parseNote(noteStr.isEmpty() ? QStringLiteral("C4") : noteStr).value_or(60);
 		const tick_t step = MusicalNotation::parseDuration(
@@ -3279,7 +3377,101 @@ int CodepositorCli::cmdPattern(const QStringList& rawArgs)
 			if (inBeat == 0) { vel = accentVel; }
 			else if (inBeat == DefaultTicksPerBar / 8) { vel = std::max(1, baseVel - 10); }
 			else { vel = std::max(1, baseVel - 25); }
-			generated.push_back({swingShift(t, step), key, dur, vel});
+			generated.push_back({swingShift(t, step), key, dur, vel, {}});
+		}
+	}
+	else if (ptype == QStringLiteral("hiphop/boom-bap-kick"))
+	{
+		const int key = MusicalNotation::parseNote(noteStr.isEmpty() ? QStringLiteral("C4") : noteStr).value_or(60);
+		const tick_t sixteenth = DefaultTicksPerBar / 16; // 12 ticks
+		const tick_t dur = std::max<tick_t>(6, static_cast<tick_t>(std::llround(sixteenth * 2.0)));
+		// Classic 2-bar syncopated boom-bap kick skeleton (16th-note indices per bar, velocity delta)
+		const std::vector<std::pair<int, int>> barA = {{0, 12}, {7, -6}, {10, 4}};
+		const std::vector<std::pair<int, int>> barB = {{0, 12}, {6, -10}, {10, 4}, {15, -18}};
+		for (int bar = 0; bar < totalBars; ++bar)
+		{
+			const tick_t barStart = static_cast<tick_t>(bar) * DefaultTicksPerBar;
+			const auto& hits = (bar % 2 == 0) ? barA : barB;
+			for (const auto& [step16, velDelta] : hits)
+			{
+				const tick_t rawPos = barStart + static_cast<tick_t>(step16) * sixteenth;
+				const tick_t pos = swingShift(rawPos, sixteenth);
+				const int vel = (step16 == 0)
+					? accentVel
+					: std::clamp(baseVel + velDelta, 1, 200);
+				generated.push_back({pos, key, dur, vel, {}});
+			}
+		}
+	}
+	else if (ptype == QStringLiteral("hiphop/trap-hats"))
+	{
+		const int key = MusicalNotation::parseNote(noteStr.isEmpty() ? QStringLiteral("C4") : noteStr).value_or(60);
+		const tick_t eighth = DefaultTicksPerBar / 8;    // 24 ticks
+		const tick_t thirtySecond = DefaultTicksPerBar / 32; // 6 ticks
+		const tick_t triplet16 = DefaultTicksPerBar / 24; // 8 ticks
+		for (int bar = 0; bar < totalBars; ++bar)
+		{
+			const tick_t barStart = static_cast<tick_t>(bar) * DefaultTicksPerBar;
+			for (int step8 = 0; step8 < 8; ++step8)
+			{
+				const tick_t slotStart = barStart + static_cast<tick_t>(step8) * eighth;
+				const bool isRollSlot = (step8 == 7) || ((bar % 2 == 1) && step8 == 3);
+				if (isRollSlot)
+				{
+					const bool useTriplet = (nextRand() % 2 == 0);
+					const tick_t subStep = useTriplet ? triplet16 : thirtySecond;
+					const int count = useTriplet ? 3 : 4;
+					for (int r = 0; r < count; ++r)
+					{
+						const int vel = std::clamp(baseVel - 22 + r * 7, 1, 200);
+						generated.push_back({slotStart + static_cast<tick_t>(r) * subStep, key,
+							std::max<tick_t>(3, subStep - 1), vel, {}});
+					}
+				}
+				else
+				{
+					const int vel = (step8 % 2 == 0) ? accentVel : std::max(1, baseVel - 16);
+					generated.push_back({swingShift(slotStart, eighth), key,
+						std::max<tick_t>(4, static_cast<tick_t>(std::llround(eighth * gate))), vel, {}});
+				}
+			}
+		}
+	}
+	else if (ptype == QStringLiteral("hiphop/808-bass"))
+	{
+		const int bassOct = octStr.isEmpty() ? 1 : std::clamp(octStr.toInt(), 0, 5);
+		const int defaultKey = MusicalNotation::parseNote(noteStr.isEmpty() ? QStringLiteral("C1") : noteStr).value_or(24);
+		const tick_t sixteenth = DefaultTicksPerBar / 16; // 12 ticks
+		// Classic 2-bar 808 rhythmic hits: (16th offset, length in 16ths)
+		const std::vector<std::pair<int, int>> barA = {{0, 10}, {10, 6}};
+		const std::vector<std::pair<int, int>> barB = {{0, 6}, {6, 4}, {10, 6}};
+		for (int bar = 0; bar < totalBars; ++bar)
+		{
+			const tick_t barStart = static_cast<tick_t>(bar) * DefaultTicksPerBar;
+			const auto& hits = (bar % 2 == 0) ? barA : barB;
+			for (std::size_t hi = 0; hi < hits.size(); ++hi)
+			{
+				const tick_t pos = barStart + static_cast<tick_t>(hits[hi].first) * sixteenth;
+				const tick_t rawLen = static_cast<tick_t>(hits[hi].second) * sixteenth;
+				const tick_t dur = std::max<tick_t>(12, static_cast<tick_t>(std::llround(rawLen * gate)));
+				int key = defaultKey;
+				if (!prog.empty())
+				{
+					const auto& ch = prog[chordIndexAtTick(pos)];
+					const int parsedBass = MusicalNotation::parseNote(ch.bassNote).value_or(defaultKey);
+					const int pc = ((parsedBass % 12) + 12) % 12;
+					key = (bassOct + 1) * 12 + pc;
+				}
+				const int vel = (hi == 0) ? accentVel : baseVel;
+				std::vector<std::pair<tick_t, double>> detune;
+				if (enableGlide && (bar % 2 == 1) && (hi + 1 == hits.size()) && dur >= 24)
+				{
+					detune.push_back({0, 0.0});
+					detune.push_back({dur / 2, 0.0});
+					detune.push_back({dur - 6, glideSemitones});
+				}
+				generated.push_back({pos, key, dur, vel, std::move(detune)});
+			}
 		}
 	}
 
@@ -3292,11 +3484,24 @@ int CodepositorCli::cmdPattern(const QStringList& rawArgs)
 	for (const auto& n : generated)
 	{
 		YAML::Node nn(YAML::NodeType::Map);
-		nn.SetStyle(YAML::EmitterStyle::Flow);
+		if (n.detune.empty()) { nn.SetStyle(YAML::EmitterStyle::Flow); }
 		nn["at"] = toStd(MusicalNotation::formatPosition(n.pos, sig));
 		nn["note"] = toStd(MusicalNotation::formatNote(n.midi, useFlats));
 		nn["len"] = toStd(MusicalNotation::formatDuration(n.len, sig));
 		nn["vel"] = n.vel;
+		if (!n.detune.empty())
+		{
+			YAML::Node dSeq(YAML::NodeType::Sequence);
+			for (const auto& [dt, semi] : n.detune)
+			{
+				YAML::Node pt(YAML::NodeType::Map);
+				pt.SetStyle(YAML::EmitterStyle::Flow);
+				pt["at"] = toStd(dt == 0 ? QStringLiteral("0") : MusicalNotation::formatDuration(dt, sig));
+				pt["semitones"] = round2(semi);
+				dSeq.push_back(pt);
+			}
+			nn["detune"] = dSeq;
+		}
 		notesSeq.push_back(nn);
 	}
 	clip["notes"] = notesSeq;
@@ -3720,7 +3925,7 @@ int CodepositorCli::cmdDescribePlugin(const QStringList& rawArgs)
 			for (const auto& [k, rawVal] : savedParams)
 			{
 				outDefaultMap[k] = rawVal;
-				defaults[toStd(k)] = toStd(formatParamValue(rawVal, fullBlobs));
+				defaults[toStd(k)] = cleanParamScalar(rawVal, fullBlobs);
 			}
 			if (defaults.size() > 0) { out["default_params"] = defaults; }
 
@@ -3835,7 +4040,7 @@ int CodepositorCli::cmdDescribePlugin(const QStringList& rawArgs)
 				snippet["vol"] = 75;
 				snippet["mixer_channel"] = 0;
 				YAML::Node params(YAML::NodeType::Map);
-				for (const auto& [k, v] : entries) { params[toStd(k)] = toStd(v); }
+				for (const auto& [k, v] : entries) { params[toStd(k)] = cleanParamScalar(v, fullBlobs); }
 				if (params.size() > 0) { snippet["params"] = params; }
 			}
 			else
@@ -3850,7 +4055,7 @@ int CodepositorCli::cmdDescribePlugin(const QStringList& rawArgs)
 					YAML::Node ctrl(YAML::NodeType::Map);
 					ctrl["tag"] = toStd(controlsTag);
 					YAML::Node attrs(YAML::NodeType::Map);
-					for (const auto& [k, v] : entries) { attrs[toStd(k)] = toStd(v); }
+					for (const auto& [k, v] : entries) { attrs[toStd(k)] = cleanParamScalar(v, fullBlobs); }
 					if (attrs.size() > 0) { ctrl["attrs"] = attrs; }
 					YAML::Node ctrlSeq(YAML::NodeType::Sequence);
 					ctrlSeq.push_back(ctrl);

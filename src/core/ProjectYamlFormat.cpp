@@ -39,6 +39,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QTextStream>
@@ -140,11 +141,64 @@ bool writeTextFileAtomic(const QString& path, const QString& content, QString* e
 	return true;
 }
 
+bool needsYaml11Quotes(const std::string& s)
+{
+	// Quote YAML 1.1 sexagesimal-like bar:beat strings (e.g. "1:1", "1:1.5", "2:3:1")
+	// so external YAML 1.1 parsers (like PyYAML) never coerce them to integers.
+	static const QRegularExpression sexagesimalRe(QStringLiteral("^\\d+:\\d+(:\\d+)?(\\.\\d+)?$"));
+	return sexagesimalRe.match(qstr(s)).hasMatch();
+}
+
+void emitYamlNode(YAML::Emitter& out, const YAML::Node& node)
+{
+	if (!node || !node.IsDefined() || node.IsNull())
+	{
+		out << YAML::Null;
+		return;
+	}
+	if (node.IsScalar())
+	{
+		const std::string s = node.Scalar();
+		if (needsYaml11Quotes(s))
+		{
+			out << YAML::DoubleQuoted << s;
+		}
+		else
+		{
+			out << node;
+		}
+		return;
+	}
+	if (node.IsSequence())
+	{
+		if (node.Style() == YAML::EmitterStyle::Flow) { out << YAML::Flow; }
+		out << YAML::BeginSeq;
+		for (const auto& item : node) { emitYamlNode(out, item); }
+		out << YAML::EndSeq;
+		return;
+	}
+	if (node.IsMap())
+	{
+		if (node.Style() == YAML::EmitterStyle::Flow) { out << YAML::Flow; }
+		out << YAML::BeginMap;
+		for (const auto& kv : node)
+		{
+			out << YAML::Key;
+			emitYamlNode(out, kv.first);
+			out << YAML::Value;
+			emitYamlNode(out, kv.second);
+		}
+		out << YAML::EndMap;
+		return;
+	}
+	out << node;
+}
+
 QString emitYaml(const YAML::Node& node)
 {
 	YAML::Emitter out;
 	out.SetIndent(2);
-	out << node;
+	emitYamlNode(out, node);
 	return qstr(out.c_str()) + QLatin1Char('\n');
 }
 
@@ -482,7 +536,7 @@ YAML::Node fxChainToYaml(const QDomElement& fxChainElem, const QString& projectD
 		YAML::Node eNode(YAML::NodeType::Map);
 		eNode["name"] = u8str(eff.attribute(QStringLiteral("name")));
 		eNode["on"] = (readModelAttrOrChild(eff, QStringLiteral("on"), QStringLiteral("1")) == QStringLiteral("1"));
-		eNode["wet"] = readModelAttrOrChild(eff, QStringLiteral("wet"), QStringLiteral("1")).toDouble();
+		eNode["wet"] = cleanFloatNode(readModelAttrOrChild(eff, QStringLiteral("wet"), QStringLiteral("1")).toDouble(), 4);
 		if (eff.hasAttribute(QStringLiteral("autoquit")) || !eff.firstChildElement(QStringLiteral("autoquit")).isNull())
 		{
 			eNode["autoquit"] = (readModelAttrOrChild(eff, QStringLiteral("autoquit"), QStringLiteral("1")) == QStringLiteral("1"));
@@ -981,7 +1035,7 @@ YAML::Node clipDomToYaml(const QDomElement& clipElem, const TimeSig& sig,
 					YAML::Node pt(YAML::NodeType::Map);
 					const tick_t tPos = t.attribute(QStringLiteral("pos"), QStringLiteral("0")).toInt();
 					pt["at"] = u8str(MusicalNotation::formatDuration(tPos, sig));
-					pt["semitones"] = t.attribute(QStringLiteral("value"), QStringLiteral("0")).toDouble();
+					pt["semitones"] = cleanFloatNode(t.attribute(QStringLiteral("value"), QStringLiteral("0")).toDouble(), 4);
 					detuneSeq.push_back(pt);
 				}
 				if (detuneSeq.size() > 0) { nNode["detune"] = detuneSeq; }
@@ -1020,11 +1074,11 @@ YAML::Node clipDomToYaml(const QDomElement& clipElem, const TimeSig& sig,
 			YAML::Node pt(YAML::NodeType::Map);
 			const tick_t tPos = t.attribute(QStringLiteral("pos"), QStringLiteral("0")).toInt();
 			pt["at"] = u8str(MusicalNotation::formatPosition(tPos, sig));
-			pt["value"] = t.attribute(QStringLiteral("value"), QStringLiteral("0")).toDouble();
+			pt["value"] = cleanFloatNode(t.attribute(QStringLiteral("value"), QStringLiteral("0")).toDouble(), 4);
 			if (t.hasAttribute(QStringLiteral("outValue"))
 				&& t.attribute(QStringLiteral("outValue")) != t.attribute(QStringLiteral("value")))
 			{
-				pt["out_value"] = t.attribute(QStringLiteral("outValue")).toDouble();
+				pt["out_value"] = cleanFloatNode(t.attribute(QStringLiteral("outValue")).toDouble(), 4);
 			}
 			points.push_back(pt);
 		}
@@ -2891,7 +2945,7 @@ bool ProjectYamlFormat::serializeDataFileToVirtualFiles(const DataFile& dataFile
 			YAML::Node chNode(YAML::NodeType::Map);
 			chNode["index"] = num;
 			chNode["name"] = u8str(name);
-			chNode["volume"] = readModelAttrOrChild(ch, QStringLiteral("volume"), QStringLiteral("1")).toDouble();
+			chNode["volume"] = cleanFloatNode(readModelAttrOrChild(ch, QStringLiteral("volume"), QStringLiteral("1")).toDouble(), 4);
 			if (readModelAttrOrChild(ch, QStringLiteral("muted"), QStringLiteral("0")) == QStringLiteral("1"))
 			{
 				chNode["muted"] = true;
@@ -2921,7 +2975,7 @@ bool ProjectYamlFormat::serializeDataFileToVirtualFiles(const DataFile& dataFile
 			{
 				YAML::Node sNode(YAML::NodeType::Map);
 				sNode["channel"] = s.attribute(QStringLiteral("channel"), QStringLiteral("0")).toInt();
-				sNode["amount"] = readModelAttrOrChild(s, QStringLiteral("amount"), QStringLiteral("1")).toDouble();
+				sNode["amount"] = cleanFloatNode(readModelAttrOrChild(s, QStringLiteral("amount"), QStringLiteral("1")).toDouble(), 4);
 				sends.push_back(sNode);
 			}
 			if (sends.size() > 0) { chNode["sends"] = sends; }
@@ -3391,11 +3445,24 @@ bool ProjectYamlFormat::writeMidiClipYaml(const QString& clipFilePath, const QSt
 }
 
 bool ProjectYamlFormat::scaffoldProject(const QString& projectDir, const QString& projectName,
-	const QString& /*templateName*/, QString* errorOut)
+	const QString& templateName, QString* errorOut)
 {
+	const QString tmpl = templateName.trimmed().isEmpty()
+		? QStringLiteral("basic")
+		: templateName.trimmed().toLower();
+	if (tmpl != QStringLiteral("basic") && tmpl != QStringLiteral("electronic")
+		&& tmpl != QStringLiteral("hiphop") && tmpl != QStringLiteral("acoustic"))
+	{
+		if (errorOut)
+		{
+			*errorOut = QStringLiteral("Unknown project template '%1' (expected: basic, electronic, hiphop, acoustic)").arg(tmpl);
+		}
+		return false;
+	}
+
 	QDir dir(projectDir);
 	if (!dir.mkpath(QStringLiteral("mixer"))
-		|| !dir.mkpath(QStringLiteral("tracks/01_synth/clips"))
+		|| !dir.mkpath(QStringLiteral("tracks"))
 		|| !dir.mkpath(QStringLiteral("presets"))
 		|| !dir.mkpath(QStringLiteral("samples"))
 		|| !dir.mkpath(QStringLiteral("blobs")))
@@ -3406,74 +3473,328 @@ bool ProjectYamlFormat::scaffoldProject(const QString& projectDir, const QString
 
 	const QString displayName = projectName.isEmpty() ? QFileInfo(projectDir).fileName() : projectName;
 
+	auto makeMixerBus = [](int idx, const char* name, double vol,
+		const std::vector<std::pair<int, double>>& sends, bool addReverb = false, bool addComp = false) -> YAML::Node
+	{
+		YAML::Node ch(YAML::NodeType::Map);
+		ch["index"] = idx;
+		ch["name"] = name;
+		ch["volume"] = vol;
+		if (addReverb || addComp)
+		{
+			YAML::Node fxChain(YAML::NodeType::Map);
+			fxChain["enabled"] = true;
+			YAML::Node effs(YAML::NodeType::Sequence);
+			if (addComp)
+			{
+				YAML::Node eff(YAML::NodeType::Map);
+				eff["name"] = "compressor";
+				eff["on"] = true;
+				eff["wet"] = 1.0;
+				YAML::Node ctrl(YAML::NodeType::Map);
+				ctrl["tag"] = "CompressorControls";
+				YAML::Node attrs(YAML::NodeType::Map);
+				attrs.SetStyle(YAML::EmitterStyle::Flow);
+				attrs["threshold"] = -14;
+				attrs["ratio"] = 2.5;
+				attrs["attack"] = 12;
+				attrs["release"] = 110;
+				ctrl["attrs"] = attrs;
+				YAML::Node ctrls(YAML::NodeType::Sequence);
+				ctrls.push_back(ctrl);
+				eff["controls"] = ctrls;
+				effs.push_back(eff);
+			}
+			if (addReverb)
+			{
+				YAML::Node eff(YAML::NodeType::Map);
+				eff["name"] = "reverbsc";
+				eff["on"] = true;
+				eff["wet"] = 1.0;
+				YAML::Node ctrl(YAML::NodeType::Map);
+				ctrl["tag"] = "ReverbSCControls";
+				YAML::Node attrs(YAML::NodeType::Map);
+				attrs.SetStyle(YAML::EmitterStyle::Flow);
+				attrs["size"] = 0.80;
+				attrs["color"] = 6000;
+				attrs["input_gain"] = 0;
+				attrs["output_gain"] = 0;
+				ctrl["attrs"] = attrs;
+				YAML::Node ctrls(YAML::NodeType::Sequence);
+				ctrls.push_back(ctrl);
+				eff["controls"] = ctrls;
+				effs.push_back(eff);
+			}
+			fxChain["effects"] = effs;
+			ch["fx_chain"] = fxChain;
+		}
+		if (!sends.empty())
+		{
+			YAML::Node sSeq(YAML::NodeType::Sequence);
+			for (const auto& [dest, amt] : sends)
+			{
+				YAML::Node s(YAML::NodeType::Map);
+				s.SetStyle(YAML::EmitterStyle::Flow);
+				s["channel"] = dest;
+				s["amount"] = amt;
+				sSeq.push_back(s);
+			}
+			ch["sends"] = sSeq;
+		}
+		return ch;
+	};
+
+	auto writeTrack = [&](const QString& slug, const YAML::Node& trackNode, const YAML::Node& clipNode,
+		const QString& clipFileName) -> bool
+	{
+		if (!dir.mkpath(QStringLiteral("tracks/%1/clips").arg(slug)))
+		{
+			if (errorOut) { *errorOut = QStringLiteral("Failed to create track directory: ") + slug; }
+			return false;
+		}
+		if (!writeTextFileAtomic(dir.filePath(QStringLiteral("tracks/%1/track.yaml").arg(slug)),
+			emitYaml(trackNode), errorOut))
+		{
+			return false;
+		}
+		if (clipNode && clipNode.IsMap())
+		{
+			if (!writeTextFileAtomic(dir.filePath(QStringLiteral("tracks/%1/clips/%2").arg(slug, clipFileName)),
+				emitYaml(clipNode), errorOut))
+			{
+				return false;
+			}
+		}
+		return true;
+	};
+
 	YAML::Node root(YAML::NodeType::Map);
 	root["format_version"] = 1;
 	root["name"] = u8str(displayName);
-	root["bpm"] = 120;
 	root["time_signature"] = "4/4";
-	root["key"] = "C minor";
 	root["master_volume"] = 100;
+
+	if (!writeTextFileAtomic(dir.filePath(QStringLiteral("mixer/00_master.yaml")),
+		emitYaml(makeMixerBus(0, "Master", 1.0, {})), errorOut))
+	{
+		return false;
+	}
+
 	YAML::Node tracks(YAML::NodeType::Sequence);
-	tracks.push_back("01_synth");
+	if (tmpl == QStringLiteral("basic"))
+	{
+		root["bpm"] = 120;
+		root["key"] = "C minor";
+		tracks.push_back("01_synth");
+
+		YAML::Node track(YAML::NodeType::Map);
+		track["name"] = "Lead Synth";
+		track["type"] = "instrument";
+		track["instrument"] = "tripleoscillator";
+		track["vol"] = 65;
+		track["mixer_channel"] = 0;
+		YAML::Node params(YAML::NodeType::Map);
+		params["wavetype0"] = 2;
+		params["vol0"] = 50;
+		params["wavetype1"] = 2;
+		params["vol1"] = 35;
+		params["coarse1"] = -12;
+		params["vol2"] = 0;
+		track["params"] = params;
+
+		YAML::Node clip(YAML::NodeType::Map);
+		clip["name"] = "Intro";
+		clip["kind"] = "midi";
+		clip["position"] = "1:1";
+		clip["length"] = "2b";
+		YAML::Node notes(YAML::NodeType::Sequence);
+		for (const auto& [at, pitch, dur] : std::vector<std::tuple<const char*, const char*, const char*>>{
+			{"1:1", "C4", "1/4"}, {"1:2", "Eb4", "1/4"}, {"1:3", "G4", "1/4"},
+			{"1:4", "Bb4", "1/4"}, {"2:1", "C5", "1/2"}, {"2:3", "G4", "1/2"}})
+		{
+			YAML::Node n(YAML::NodeType::Map);
+			n.SetStyle(YAML::EmitterStyle::Flow);
+			n["at"] = at;
+			n["note"] = pitch;
+			n["len"] = dur;
+			n["vel"] = 100;
+			notes.push_back(n);
+		}
+		clip["notes"] = notes;
+		if (!writeTrack(QStringLiteral("01_synth"), track, clip, QStringLiteral("01_intro.yaml"))) { return false; }
+	}
+	else if (tmpl == QStringLiteral("electronic"))
+	{
+		root["bpm"] = 122;
+		root["key"] = "A minor";
+		for (const auto& [file, node] : std::vector<std::pair<const char*, YAML::Node>>{
+			{"mixer/01_drums.yaml", makeMixerBus(1, "Drums", 0.95, {{0, 1.0}}, false, true)},
+			{"mixer/02_bass.yaml", makeMixerBus(2, "Bass", 0.9, {{0, 1.0}})},
+			{"mixer/03_synths.yaml", makeMixerBus(3, "Synths", 0.85, {{0, 1.0}, {4, 0.25}})},
+			{"mixer/04_reverb_aux.yaml", makeMixerBus(4, "Reverb Aux", 0.7, {{0, 1.0}}, true, false)}})
+		{
+			if (!writeTextFileAtomic(dir.filePath(QString::fromLatin1(file)), emitYaml(node), errorOut)) { return false; }
+		}
+
+		tracks.push_back("01_kick");
+		tracks.push_back("02_bass");
+		tracks.push_back("03_lead");
+
+		YAML::Node kick(YAML::NodeType::Map);
+		kick["name"] = "Kick";
+		kick["type"] = "instrument";
+		kick["instrument"] = "kicker";
+		kick["vol"] = 75;
+		kick["use_master_pitch"] = false;
+		kick["mixer_channel"] = 1;
+		YAML::Node kClip(YAML::NodeType::Map);
+		kClip["name"] = "Four on the Floor";
+		kClip["kind"] = "midi";
+		kClip["position"] = "1:1";
+		kClip["length"] = "2b";
+		YAML::Node kNotes(YAML::NodeType::Sequence);
+		for (const char* pos : {"1:1", "1:2", "1:3", "1:4", "2:1", "2:2", "2:3", "2:4"})
+		{
+			YAML::Node n(YAML::NodeType::Map);
+			n.SetStyle(YAML::EmitterStyle::Flow);
+			n["at"] = pos; n["note"] = "C4"; n["len"] = "1/8"; n["vel"] = 100;
+			kNotes.push_back(n);
+		}
+		kClip["notes"] = kNotes;
+
+		YAML::Node bass(YAML::NodeType::Map);
+		bass["name"] = "Rolling Bass";
+		bass["type"] = "instrument";
+		bass["instrument"] = "tripleoscillator";
+		bass["vol"] = 70;
+		bass["mixer_channel"] = 2;
+		YAML::Node bParams(YAML::NodeType::Map);
+		bParams["wavetype0"] = 2; bParams["vol0"] = 60; bParams["vol1"] = 0; bParams["vol2"] = 0;
+		bass["params"] = bParams;
+		YAML::Node bClip(YAML::NodeType::Map);
+		bClip["name"] = "Bassline";
+		bClip["kind"] = "midi";
+		bClip["position"] = "1:1";
+		bClip["length"] = "2b";
+		YAML::Node bNotes(YAML::NodeType::Sequence);
+		for (const auto& [pos, note] : std::vector<std::pair<const char*, const char*>>{
+			{"1:1", "A2"}, {"1:2", "A2"}, {"1:3", "A2"}, {"1:4", "A2"},
+			{"2:1", "F2"}, {"2:2", "F2"}, {"2:3", "G2"}, {"2:4", "G2"}})
+		{
+			YAML::Node n(YAML::NodeType::Map);
+			n.SetStyle(YAML::EmitterStyle::Flow);
+			n["at"] = pos; n["note"] = note; n["len"] = "1/8"; n["vel"] = 95;
+			bNotes.push_back(n);
+		}
+		bClip["notes"] = bNotes;
+
+		YAML::Node lead(YAML::NodeType::Map);
+		lead["name"] = "Lead Synth";
+		lead["type"] = "instrument";
+		lead["instrument"] = "tripleoscillator";
+		lead["vol"] = 65;
+		lead["mixer_channel"] = 3;
+		YAML::Node lParams(YAML::NodeType::Map);
+		lParams["wavetype0"] = 2; lParams["vol0"] = 50; lParams["wavetype1"] = 2; lParams["vol1"] = 35; lParams["vol2"] = 0;
+		lead["params"] = lParams;
+
+		if (!writeTrack(QStringLiteral("01_kick"), kick, kClip, QStringLiteral("01_beat.yaml"))) { return false; }
+		if (!writeTrack(QStringLiteral("02_bass"), bass, bClip, QStringLiteral("01_bass.yaml"))) { return false; }
+		if (!writeTrack(QStringLiteral("03_lead"), lead, YAML::Node(), QString())) { return false; }
+	}
+	else if (tmpl == QStringLiteral("hiphop"))
+	{
+		root["bpm"] = 86;
+		root["key"] = "D minor";
+		for (const auto& [file, node] : std::vector<std::pair<const char*, YAML::Node>>{
+			{"mixer/01_drums.yaml", makeMixerBus(1, "Drums", 0.95, {{0, 1.0}}, false, true)},
+			{"mixer/02_bass.yaml", makeMixerBus(2, "Bass", 0.9, {{0, 1.0}})},
+			{"mixer/03_keys.yaml", makeMixerBus(3, "Keys", 0.85, {{0, 1.0}, {4, 0.30}})},
+			{"mixer/04_reverb_aux.yaml", makeMixerBus(4, "Reverb Aux", 0.65, {{0, 1.0}}, true, false)}})
+		{
+			if (!writeTextFileAtomic(dir.filePath(QString::fromLatin1(file)), emitYaml(node), errorOut)) { return false; }
+		}
+
+		tracks.push_back("01_kick");
+		tracks.push_back("02_bass");
+		tracks.push_back("03_keys");
+
+		YAML::Node kick(YAML::NodeType::Map);
+		kick["name"] = "Boom-Bap Kick";
+		kick["type"] = "instrument";
+		kick["instrument"] = "kicker";
+		kick["vol"] = 75;
+		kick["use_master_pitch"] = false;
+		kick["mixer_channel"] = 1;
+
+		YAML::Node bass(YAML::NodeType::Map);
+		bass["name"] = "Sub Bass";
+		bass["type"] = "instrument";
+		bass["instrument"] = "tripleoscillator";
+		bass["vol"] = 75;
+		bass["mixer_channel"] = 2;
+		YAML::Node bParams(YAML::NodeType::Map);
+		bParams["wavetype0"] = 0; bParams["vol0"] = 80; bParams["vol1"] = 0; bParams["vol2"] = 0;
+		bass["params"] = bParams;
+
+		YAML::Node keys(YAML::NodeType::Map);
+		keys["name"] = "Melancholic Keys";
+		keys["type"] = "instrument";
+		keys["instrument"] = "xpressive";
+		keys["vol"] = 60;
+		keys["mixer_channel"] = 3;
+		YAML::Node kParams(YAML::NodeType::Map);
+		kParams["O1"] = "sinew(t*f + 0.25*sinew(2*t*f)) * exp(-2.2*t)";
+		kParams["O2"] = "sinew(t*f*1.003 + 0.25*sinew(2*t*f)) * exp(-2.2*t)";
+		keys["params"] = kParams;
+
+		if (!writeTrack(QStringLiteral("01_kick"), kick, YAML::Node(), QString())) { return false; }
+		if (!writeTrack(QStringLiteral("02_bass"), bass, YAML::Node(), QString())) { return false; }
+		if (!writeTrack(QStringLiteral("03_keys"), keys, YAML::Node(), QString())) { return false; }
+	}
+	else // acoustic
+	{
+		root["bpm"] = 100;
+		root["key"] = "G major";
+		for (const auto& [file, node] : std::vector<std::pair<const char*, YAML::Node>>{
+			{"mixer/01_percussion.yaml", makeMixerBus(1, "Percussion", 0.9, {{0, 1.0}, {4, 0.15}})},
+			{"mixer/02_bass.yaml", makeMixerBus(2, "Bass", 0.9, {{0, 1.0}})},
+			{"mixer/03_instruments.yaml", makeMixerBus(3, "Instruments", 0.85, {{0, 1.0}, {4, 0.25}})},
+			{"mixer/04_room_reverb.yaml", makeMixerBus(4, "Room Reverb", 0.6, {{0, 1.0}}, true, false)}})
+		{
+			if (!writeTextFileAtomic(dir.filePath(QString::fromLatin1(file)), emitYaml(node), errorOut)) { return false; }
+		}
+
+		tracks.push_back("01_keys");
+		tracks.push_back("02_bass");
+
+		YAML::Node keys(YAML::NodeType::Map);
+		keys["name"] = "Warm Piano";
+		keys["type"] = "instrument";
+		keys["instrument"] = "xpressive";
+		keys["vol"] = 60;
+		keys["mixer_channel"] = 3;
+		YAML::Node kParams(YAML::NodeType::Map);
+		kParams["O1"] = "sinew(t*f + 0.2*sinew(2*t*f)) * exp(-2.5*t)";
+		kParams["O2"] = "sinew(t*f*1.002 + 0.2*sinew(2*t*f)) * exp(-2.5*t)";
+		keys["params"] = kParams;
+
+		YAML::Node bass(YAML::NodeType::Map);
+		bass["name"] = "Upright Bass";
+		bass["type"] = "instrument";
+		bass["instrument"] = "tripleoscillator";
+		bass["vol"] = 70;
+		bass["mixer_channel"] = 2;
+		YAML::Node bParams(YAML::NodeType::Map);
+		bParams["wavetype0"] = 1; bParams["vol0"] = 75; bParams["vol1"] = 0; bParams["vol2"] = 0;
+		bass["params"] = bParams;
+
+		if (!writeTrack(QStringLiteral("01_keys"), keys, YAML::Node(), QString())) { return false; }
+		if (!writeTrack(QStringLiteral("02_bass"), bass, YAML::Node(), QString())) { return false; }
+	}
+
 	root["tracks"] = tracks;
-
-	YAML::Node master(YAML::NodeType::Map);
-	master["index"] = 0;
-	master["name"] = "Master";
-	master["volume"] = 1.0;
-
-	YAML::Node track(YAML::NodeType::Map);
-	track["name"] = "Lead Synth";
-	track["type"] = "instrument";
-	track["instrument"] = "tripleoscillator";
-	track["vol"] = 65;
-	track["mixer_channel"] = 0;
-	YAML::Node params(YAML::NodeType::Map);
-	params["wavetype0"] = 2;
-	params["vol0"] = 50;
-	params["wavetype1"] = 2;
-	params["vol1"] = 35;
-	params["coarse1"] = -12;
-	params["vol2"] = 0;
-	track["params"] = params;
-
-	YAML::Node clip(YAML::NodeType::Map);
-	clip["name"] = "Intro";
-	clip["kind"] = "midi";
-	clip["position"] = "1:1";
-	clip["length"] = "2b";
-	YAML::Node notes(YAML::NodeType::Sequence);
-	for (const auto& [at, pitch, dur] : std::vector<std::tuple<const char*, const char*, const char*>>{
-		{"1:1", "C4", "1/4"},
-		{"1:2", "Eb4", "1/4"},
-		{"1:3", "G4", "1/4"},
-		{"1:4", "Bb4", "1/4"},
-		{"2:1", "C5", "1/2"},
-		{"2:3", "G4", "1/2"}})
-	{
-		YAML::Node n(YAML::NodeType::Map);
-		n["at"] = at;
-		n["note"] = pitch;
-		n["len"] = dur;
-		n["vel"] = 100;
-		notes.push_back(n);
-	}
-	clip["notes"] = notes;
-
 	if (!writeTextFileAtomic(dir.filePath(QString::fromLatin1(RootManifestName)), emitYaml(root), errorOut))
-	{
-		return false;
-	}
-	if (!writeTextFileAtomic(dir.filePath(QStringLiteral("mixer/00_master.yaml")), emitYaml(master), errorOut))
-	{
-		return false;
-	}
-	if (!writeTextFileAtomic(dir.filePath(QStringLiteral("tracks/01_synth/track.yaml")), emitYaml(track), errorOut))
-	{
-		return false;
-	}
-	if (!writeTextFileAtomic(dir.filePath(QStringLiteral("tracks/01_synth/clips/01_intro.yaml")),
-		emitYaml(clip), errorOut))
 	{
 		return false;
 	}
@@ -3481,7 +3802,6 @@ bool ProjectYamlFormat::scaffoldProject(const QString& projectDir, const QString
 	{
 		return false;
 	}
-
 	return writeTextFileAtomic(dir.filePath(QStringLiteral("SKILL.md")), defaultAgentSkillText(), errorOut);
 }
 
