@@ -1554,6 +1554,19 @@ QDomElement ProjectYamlFormat::compileTrackDirToDom(const QString& projectRoot, 
 		}
 
 		instWrapper.appendChild(instBody);
+		const YAML::Node instKeyMap = pickNode("plugin_key");
+		if (instKeyMap && instKeyMap.IsMap())
+		{
+			QDomElement keyElem = doc.createElement(QStringLiteral("key"));
+			for (const auto& kv : instKeyMap)
+			{
+				QDomElement a = doc.createElement(QStringLiteral("attribute"));
+				a.setAttribute(QStringLiteral("name"), nodeToQString(kv.first));
+				a.setAttribute(QStringLiteral("value"), nodeToQString(kv.second));
+				keyElem.appendChild(a);
+			}
+			instWrapper.appendChild(keyElem);
+		}
 		itEl.appendChild(instWrapper);
 
 		// Optional eldata / arpeggiator / chordcreator / midiport
@@ -2973,6 +2986,17 @@ bool ProjectYamlFormat::serializeDataFileToVirtualFiles(const DataFile& dataFile
 				{
 					const QString instName = inst.attribute(QStringLiteral("name"));
 					tNode["instrument"] = u8str(instName);
+					if (const QDomElement keyElem = inst.firstChildElement(QStringLiteral("key")); !keyElem.isNull())
+					{
+						YAML::Node keyMap(YAML::NodeType::Map);
+						for (QDomElement attr = keyElem.firstChildElement(QStringLiteral("attribute"));
+							!attr.isNull();
+							attr = attr.nextSiblingElement(QStringLiteral("attribute")))
+						{
+							keyMap[u8str(attr.attribute(QStringLiteral("name")))] = u8str(attr.attribute(QStringLiteral("value")));
+						}
+						if (keyMap.size() > 0) { tNode["plugin_key"] = keyMap; }
+					}
 					const QDomElement body = inst.firstChildElement(instName);
 					if (!body.isNull())
 					{
@@ -3484,7 +3508,7 @@ bool ProjectYamlFormat::savePresetFromTrack(const QString& projectDir, const QSt
 	preset["name"] = u8str(presetName);
 	preset["instrument"] = trackNode["instrument"];
 	for (const char* key : {"vol", "pan", "pitch", "pitch_range", "base_note", "use_master_pitch",
-		"params", "instrument_raw", "eldata", "arpeggiator", "chordcreator", "midiport", "fx_chain"})
+		"plugin_key", "params", "instrument_raw", "eldata", "arpeggiator", "chordcreator", "midiport", "fx_chain"})
 	{
 		if (trackNode[key]) { preset[key] = trackNode[key]; }
 	}

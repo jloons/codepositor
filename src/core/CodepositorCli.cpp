@@ -348,12 +348,22 @@ const std::vector<CommandSpec>& commandRegistry()
 			}, 1, nullptr},
 		{"list-instruments", "Assets, Theory & Sound Design",
 			"codepositor list-instruments [options...]",
-			"List installed instrument plugins",
-			{}, 0, nullptr},
+			"List installed instrument plugins (native + optional LV2/LADSPA)",
+			{
+				{"--include-lv2", "", "", "Include installed LV2 sub-plugin instruments"},
+				{"--include-ladspa", "", "", "Include installed LADSPA sub-plugins (if any)"},
+				{"--all", "", "", "Include native + LV2 + LADSPA sub-plugins"},
+				{"--query", "-q", "<text>", "Substring filter across plugin name/selector"}
+			}, 0, nullptr},
 		{"list-effects", "Assets, Theory & Sound Design",
 			"codepositor list-effects [options...]",
-			"List installed audio effect plugins",
-			{}, 0, nullptr},
+			"List installed audio effect plugins (native + optional LV2/LADSPA)",
+			{
+				{"--include-lv2", "", "", "Include installed LV2 sub-plugin effects"},
+				{"--include-ladspa", "", "", "Include installed LADSPA sub-plugin effects"},
+				{"--all", "", "", "Include native + LV2 + LADSPA sub-plugins"},
+				{"--query", "-q", "<text>", "Substring filter across plugin name/selector"}
+			}, 0, nullptr},
 		{"list-samples", "Assets, Theory & Sound Design",
 			"codepositor list-samples [options...]",
 			"List available audio samples",
@@ -368,8 +378,8 @@ const std::vector<CommandSpec>& commandRegistry()
 			"List canonical automatable semantic target paths with ranges & values",
 			{}, 2, nullptr},
 		{"describe-plugin", "Assets, Theory & Sound Design",
-			"codepositor describe-plugin <name> [name2 ...] [options...]",
-			"Inspect instrument/effect params, controls & ready-to-paste YAML snippet",
+			"codepositor describe-plugin <name|lv2:URI|ladspa:PLUGIN> [name2 ...] [options...]",
+			"Inspect native, LV2 or LADSPA plugin params, controls & YAML snippet",
 			{
 				{"--full", "", "", "Expand large base64/binary default parameters"},
 				{"--yaml-snippet", "", "", "Print ready-to-paste YAML block for track.yaml or fx_chain"},
@@ -1450,6 +1460,127 @@ RenderSyncResult renderProjectParallelIfEligible(const RenderSyncOptions& ro)
 	return res;
 }
 
+QString subPluginCacheSuffix(const YAML::Node& keyNode)
+{
+	if (!keyNode || !keyNode.IsMap()) { return QString(); }
+	QStringList parts;
+	for (const auto& kv : keyNode)
+	{
+		parts.append(QString::fromStdString(kv.first.as<std::string>(""))
+			+ QLatin1Char('=') + QString::fromStdString(kv.second.as<std::string>("")));
+	}
+	parts.sort();
+	return parts.join(QLatin1Char('&'));
+}
+
+Plugin::Descriptor::SubPluginFeatures::Key buildSubPluginKeyFromYaml(
+	const Plugin::Descriptor* desc, const YAML::Node& keyNode)
+{
+	Plugin::Descriptor::SubPluginFeatures::Key::AttributeMap attrs;
+	if (keyNode && keyNode.IsMap())
+	{
+		for (const auto& kv : keyNode)
+		{
+			attrs[QString::fromStdString(kv.first.as<std::string>(""))] =
+				QString::fromStdString(kv.second.as<std::string>(""));
+		}
+	}
+	return Plugin::Descriptor::SubPluginFeatures::Key(desc, QString(), attrs);
+}
+
+QString formatSubPluginSelector(const QString& containerName, const Plugin::Descriptor::SubPluginFeatures::Key& key)
+{
+	const QString low = containerName.toLower();
+	if (low == QStringLiteral("lv2effect") || low == QStringLiteral("lv2instrument"))
+	{
+		const QString uri = key.attributes.value(QStringLiteral("uri"));
+		return QStringLiteral("lv2:") + (uri.isEmpty() ? key.name : uri);
+	}
+	if (low == QStringLiteral("ladspaeffect"))
+	{
+		const QString file = key.attributes.value(QStringLiteral("file"));
+		const QString plug = key.attributes.value(QStringLiteral("plugin"));
+		if (!file.isEmpty() && !plug.isEmpty())
+		{
+			return QStringLiteral("ladspa:%1:%2").arg(file, plug);
+		}
+		return QStringLiteral("ladspa:") + (!plug.isEmpty() ? plug : key.name);
+	}
+	return containerName;
+}
+
+bool resolveSubPluginSelector(const QString& rawSelector, QString& containerOut,
+	Plugin::Descriptor::SubPluginFeatures::Key& keyOut, Plugin::Type& typeOut, QString& errOut)
+{
+	const bool isLv2 = rawSelector.startsWith(QStringLiteral("lv2:"), Qt::CaseInsensitive);
+	const bool isLadspa = rawSelector.startsWith(QStringLiteral("ladspa:"), Qt::CaseInsensitive);
+	if (!isLv2 && !isLadspa) { return false; }
+
+	const QString query = rawSelector.mid(isLv2 ? 4 : 7).trimmed();
+	if (query.isEmpty())
+	{
+		errOut = QStringLiteral("Empty sub-plugin selector '%1'").arg(rawSelector);
+		return false;
+	}
+
+	const QStringList containers = isLv2
+		? QStringList{QStringLiteral("lv2effect"), QStringLiteral("lv2instrument")}
+		: QStringList{QStringLiteral("ladspaeffect")};
+
+	QStringList partialMatches;
+	for (const QString& cName : containers)
+	{
+		const auto info = getPluginFactory()->pluginInfo(cName.toUtf8().constData());
+		if (info.isNull() || !info.descriptor || !info.descriptor->subPluginFeatures) { continue; }
+		Plugin::Descriptor::SubPluginFeatures::KeyList keys;
+		info.descriptor->subPluginFeatures->listSubPluginKeys(info.descriptor, keys);
+		for (const auto& k : keys)
+		{
+			const QString sel = formatSubPluginSelector(cName, k);
+			const QString uri = k.attributes.value(QStringLiteral("uri"));
+			const QString file = k.attributes.value(QStringLiteral("file"));
+			const QString plug = k.attributes.value(QStringLiteral("plugin"));
+			const QString disp = k.displayName();
+
+			const bool exact = (sel.compare(rawSelector, Qt::CaseInsensitive) == 0)
+				|| (!uri.isEmpty() && uri.compare(query, Qt::CaseInsensitive) == 0)
+				|| (!plug.isEmpty() && plug.compare(query, Qt::CaseInsensitive) == 0)
+				|| (!file.isEmpty() && !plug.isEmpty()
+					&& QStringLiteral("%1:%2").arg(file, plug).compare(query, Qt::CaseInsensitive) == 0)
+				|| (disp.compare(query, Qt::CaseInsensitive) == 0);
+			if (exact)
+			{
+				containerOut = cName;
+				keyOut = k;
+				typeOut = info.descriptor->type;
+				return true;
+			}
+
+			if (sel.contains(query, Qt::CaseInsensitive) || disp.contains(query, Qt::CaseInsensitive)
+				|| plug.contains(query, Qt::CaseInsensitive))
+			{
+				if (partialMatches.isEmpty())
+				{
+					containerOut = cName;
+					keyOut = k;
+					typeOut = info.descriptor->type;
+				}
+				partialMatches.append(sel);
+			}
+		}
+	}
+
+	if (partialMatches.size() == 1) { return true; }
+	if (partialMatches.size() > 1)
+	{
+		errOut = QStringLiteral("Ambiguous sub-plugin selector '%1'; matches: %2")
+			.arg(rawSelector, partialMatches.mid(0, 6).join(QStringLiteral(", ")));
+		return false;
+	}
+	errOut = QStringLiteral("Sub-plugin '%1' not found. Run 'codepositor list-effects --all' or 'list-instruments --all'.").arg(rawSelector);
+	return false;
+}
+
 void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagnostic>& diagnostics,
 	const QString& singleFileFilter = QString())
 {
@@ -1561,10 +1692,13 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 	std::map<QString, std::set<QString>> instValidKeys;
 	std::map<QString, std::pair<QString, std::set<QString>>> effValidInfo; // name -> (controls_tag, valid attrs)
 
-	auto getInstrumentKeys = [&](const QString& instName) -> std::optional<std::set<QString>>
+	auto getInstrumentKeys = [&](const QString& instName,
+		const YAML::Node& pluginKeyNode = YAML::Node()) -> std::optional<std::set<QString>>
 	{
 		const QString low = instName.trimmed().toLower();
-		if (const auto it = instValidKeys.find(low); it != instValidKeys.end()) { return it->second; }
+		const QString suffix = subPluginCacheSuffix(pluginKeyNode);
+		const QString cacheKey = suffix.isEmpty() ? low : (low + QLatin1Char('|') + suffix);
+		if (const auto it = instValidKeys.find(cacheKey); it != instValidKeys.end()) { return it->second; }
 
 		const auto info = getPluginFactory()->pluginInfo(low.toUtf8().constData());
 		if (info.isNull() || !info.descriptor || info.descriptor->type != Plugin::Type::Instrument)
@@ -1575,7 +1709,17 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 		std::set<QString> keys;
 		if (auto* track = dynamic_cast<InstrumentTrack*>(Track::create(Track::Type::Instrument, Engine::getSong())))
 		{
-			if (Instrument* inst = track->loadInstrument(low))
+			Instrument* inst = nullptr;
+			if (pluginKeyNode && pluginKeyNode.IsMap() && pluginKeyNode.size() > 0)
+			{
+				const auto subKey = buildSubPluginKeyFromYaml(info.descriptor, pluginKeyNode);
+				inst = track->loadInstrument(low, &subKey);
+			}
+			else
+			{
+				inst = track->loadInstrument(low);
+			}
+			if (inst)
 			{
 				QDomDocument doc(QStringLiteral("strict"));
 				QDomElement root = doc.createElement(QStringLiteral("root"));
@@ -1587,14 +1731,17 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 				}
 			}
 		}
-		instValidKeys[low] = keys;
+		instValidKeys[cacheKey] = keys;
 		return keys;
 	};
 
-	auto getEffectInfo = [&](const QString& effName) -> std::optional<std::pair<QString, std::set<QString>>>
+	auto getEffectInfo = [&](const QString& effName,
+		const YAML::Node& pluginKeyNode = YAML::Node()) -> std::optional<std::pair<QString, std::set<QString>>>
 	{
 		const QString low = effName.trimmed().toLower();
-		if (const auto it = effValidInfo.find(low); it != effValidInfo.end()) { return it->second; }
+		const QString suffix = subPluginCacheSuffix(pluginKeyNode);
+		const QString cacheKey = suffix.isEmpty() ? low : (low + QLatin1Char('|') + suffix);
+		if (const auto it = effValidInfo.find(cacheKey); it != effValidInfo.end()) { return it->second; }
 
 		const auto info = getPluginFactory()->pluginInfo(low.toUtf8().constData());
 		if (info.isNull() || !info.descriptor || info.descriptor->type != Plugin::Type::Effect)
@@ -1603,7 +1750,16 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 		}
 
 		EffectChain chain(nullptr);
-		Effect* eff = Effect::instantiate(low, &chain, nullptr);
+		Effect* eff = nullptr;
+		if (pluginKeyNode && pluginKeyNode.IsMap() && pluginKeyNode.size() > 0)
+		{
+			auto subKey = buildSubPluginKeyFromYaml(info.descriptor, pluginKeyNode);
+			eff = Effect::instantiate(low, &chain, &subKey);
+		}
+		else
+		{
+			eff = Effect::instantiate(low, &chain, nullptr);
+		}
 		if (!eff || !eff->isOkay())
 		{
 			delete eff;
@@ -1624,8 +1780,8 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 			}
 		}
 		delete eff;
-		effValidInfo[low] = {ctrlTag, keys};
-		return effValidInfo[low];
+		effValidInfo[cacheKey] = {ctrlTag, keys};
+		return effValidInfo[cacheKey];
 	};
 
 	auto validateFxChainNode = [&](const YAML::Node& fxNode, const QString& filePath)
@@ -1635,7 +1791,7 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 		{
 			if (!eNode.IsMap() || !eNode["name"]) { continue; }
 			const QString effName = QString::fromStdString(eNode["name"].as<std::string>(""));
-			const auto effInfo = getEffectInfo(effName);
+			const auto effInfo = getEffectInfo(effName, eNode["plugin_key"]);
 			if (!effInfo.has_value())
 			{
 				const auto mark = eNode["name"].Mark();
@@ -1739,7 +1895,7 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 					}
 					if (instName.isEmpty()) { instName = QStringLiteral("tripleoscillator"); }
 
-					const auto validKeys = getInstrumentKeys(instName);
+					const auto validKeys = getInstrumentKeys(instName, node["plugin_key"]);
 					if (!validKeys.has_value())
 					{
 						const auto mark = node["instrument"] ? node["instrument"].Mark() : node.Mark();
@@ -1788,7 +1944,7 @@ void runStrictPluginValidation(const QString& projectRoot, std::vector<YamlDiagn
 				if (pNode["instrument"])
 				{
 					const QString instName = QString::fromStdString(pNode["instrument"].as<std::string>(""));
-					const auto validKeys = getInstrumentKeys(instName);
+					const auto validKeys = getInstrumentKeys(instName, pNode["plugin_key"]);
 					if (!validKeys.has_value())
 					{
 						const auto mark = pNode["instrument"].Mark();
@@ -3260,8 +3416,14 @@ int CodepositorCli::cmdListPlugins(const QString& kind, const QStringList& rawAr
 	}
 
 	const OutputFormat fmt = extractFormat(args);
+	const bool includeAll = takeFlag(args, QStringLiteral("--all"));
+	const bool includeLv2 = includeAll || takeFlag(args, QStringLiteral("--include-lv2"));
+	const bool includeLadspa = includeAll || takeFlag(args, QStringLiteral("--include-ladspa"));
+	const QString query = takeOptionValue(args, QStringLiteral("--query"), QStringLiteral("-q")).trimmed().toLower();
 	if (!rejectUnknownFlags(args, QStringLiteral("list-") + kind + QStringLiteral("s"))) { return EXIT_FAILURE; }
-	ConfigManager::inst()->loadConfigFile();
+	const bool needEngine = includeLv2 || includeLadspa;
+	if (needEngine) { Engine::init(true); }
+	else { ConfigManager::inst()->loadConfigFile(); }
 	PluginFactory::setupSearchPaths();
 
 	const Plugin::Type ptype = (kind == QStringLiteral("effect")) ? Plugin::Type::Effect : Plugin::Type::Instrument;
@@ -3280,16 +3442,74 @@ int CodepositorCli::cmdListPlugins(const QString& kind, const QStringList& rawAr
 	YAML::Node out(YAML::NodeType::Map);
 	out["kind"] = toStd(kind);
 	YAML::Node list(YAML::NodeType::Sequence);
+	int lv2Available = 0;
+	int ladspaAvailable = 0;
+
 	for (const Plugin::Descriptor* desc : sorted)
 	{
-		YAML::Node item(YAML::NodeType::Map);
-		item["name"] = desc->name;
-		if (desc->displayName) { item["display_name"] = desc->displayName; }
-		if (desc->description) { item["description"] = desc->description; }
-		list.push_back(item);
+		const QString dName = QString::fromUtf8(desc->name);
+		const QString dispName = desc->displayName ? QString::fromUtf8(desc->displayName) : QString();
+		const QString descText = desc->description ? QString::fromUtf8(desc->description) : QString();
+		const bool matchesNative = query.isEmpty()
+			|| dName.toLower().contains(query)
+			|| dispName.toLower().contains(query)
+			|| descText.toLower().contains(query);
+		if (matchesNative)
+		{
+			YAML::Node item(YAML::NodeType::Map);
+			item["name"] = desc->name;
+			if (desc->displayName) { item["display_name"] = desc->displayName; }
+			if (desc->description) { item["description"] = desc->description; }
+			list.push_back(item);
+		}
+
+		if (desc->subPluginFeatures)
+		{
+			const QString low = dName.toLower();
+			const bool isLv2 = (low == QStringLiteral("lv2effect") || low == QStringLiteral("lv2instrument"));
+			const bool isLadspa = (low == QStringLiteral("ladspaeffect"));
+			if (isLv2 || isLadspa)
+			{
+				Plugin::Descriptor::SubPluginFeatures::KeyList keys;
+				desc->subPluginFeatures->listSubPluginKeys(desc, keys);
+				if (isLv2) { lv2Available += static_cast<int>(keys.size()); }
+				if (isLadspa) { ladspaAvailable += static_cast<int>(keys.size()); }
+
+				if ((isLv2 && includeLv2) || (isLadspa && includeLadspa))
+				{
+					for (const auto& k : keys)
+					{
+						const QString sel = formatSubPluginSelector(dName, k);
+						const QString subDisp = k.displayName();
+						if (!query.isEmpty()
+							&& !sel.toLower().contains(query)
+							&& !subDisp.toLower().contains(query))
+						{
+							continue;
+						}
+						YAML::Node subItem(YAML::NodeType::Map);
+						subItem["selector"] = toStd(sel);
+						subItem["container"] = desc->name;
+						subItem["format"] = isLv2 ? "lv2" : "ladspa";
+						if (!subDisp.isEmpty()) { subItem["display_name"] = toStd(subDisp); }
+						YAML::Node km(YAML::NodeType::Map);
+						km.SetStyle(YAML::EmitterStyle::Flow);
+						for (auto it = k.attributes.constBegin(); it != k.attributes.constEnd(); ++it)
+						{
+							km[toStd(it.key())] = toStd(it.value());
+						}
+						if (km.size() > 0) { subItem["plugin_key"] = km; }
+						list.push_back(subItem);
+					}
+				}
+			}
+		}
 	}
 	out["count"] = static_cast<int>(list.size());
+	if (lv2Available > 0 && !includeLv2) { out["lv2_available"] = lv2Available; }
+	if (ladspaAvailable > 0 && !includeLadspa) { out["ladspa_available"] = ladspaAvailable; }
 	out["plugins"] = list;
+	if (needEngine) { Engine::destroy(); }
 	writeOut(out, fmt);
 	return EXIT_SUCCESS;
 }
@@ -3437,19 +3657,53 @@ int CodepositorCli::cmdDescribePlugin(const QStringList& rawArgs)
 	Engine::init(true);
 	PluginFactory::setupSearchPaths();
 
-	auto describeSingle = [&](const QString& pluginName, YAML::Node& resultOut, QString& errOut) -> bool
+	auto describeSingle = [&](const QString& rawSelector, YAML::Node& resultOut, QString& errOut) -> bool
 	{
+		QString pluginName = rawSelector.trimmed();
+		bool isSubPlugin = false;
+		Plugin::Descriptor::SubPluginFeatures::Key subKey;
+		Plugin::Type resolvedType = Plugin::Type::Effect;
+		if (pluginName.startsWith(QStringLiteral("lv2:"), Qt::CaseInsensitive)
+			|| pluginName.startsWith(QStringLiteral("ladspa:"), Qt::CaseInsensitive))
+		{
+			if (!resolveSubPluginSelector(pluginName, pluginName, subKey, resolvedType, errOut))
+			{
+				return false;
+			}
+			isSubPlugin = true;
+		}
+		else
+		{
+			pluginName = pluginName.toLower();
+		}
+
 		const auto info = getPluginFactory()->pluginInfo(pluginName.toUtf8().constData());
 		if (info.isNull() || !info.descriptor)
 		{
-			errOut = QStringLiteral("plugin '%1' not found. Use 'list-instruments' or 'list-effects'.").arg(pluginName);
+			errOut = QStringLiteral("plugin '%1' not found. Use 'list-instruments' or 'list-effects'.").arg(rawSelector);
 			return false;
 		}
 
 		YAML::Node out(YAML::NodeType::Map);
 		out["name"] = info.descriptor->name;
-		if (info.descriptor->displayName) { out["display_name"] = info.descriptor->displayName; }
-		if (info.descriptor->description) { out["description"] = info.descriptor->description; }
+		if (isSubPlugin)
+		{
+			out["selector"] = toStd(formatSubPluginSelector(pluginName, subKey));
+			const QString disp = subKey.displayName();
+			if (!disp.isEmpty()) { out["display_name"] = toStd(disp); }
+			YAML::Node km(YAML::NodeType::Map);
+			km.SetStyle(YAML::EmitterStyle::Flow);
+			for (auto it = subKey.attributes.constBegin(); it != subKey.attributes.constEnd(); ++it)
+			{
+				km[toStd(it.key())] = toStd(it.value());
+			}
+			if (km.size() > 0) { out["plugin_key"] = km; }
+		}
+		else
+		{
+			if (info.descriptor->displayName) { out["display_name"] = info.descriptor->displayName; }
+			if (info.descriptor->description) { out["description"] = info.descriptor->description; }
+		}
 		out["type"] = (info.descriptor->type == Plugin::Type::Effect ? "effect" : "instrument");
 
 		auto populateControlsAndDefaults = [&](SerializingObject* serialObj, QObject* modelRoot,
@@ -3524,7 +3778,10 @@ int CodepositorCli::cmdDescribePlugin(const QStringList& rawArgs)
 			auto* track = dynamic_cast<InstrumentTrack*>(Track::create(Track::Type::Instrument, Engine::getSong()));
 			if (track)
 			{
-				if (Instrument* inst = track->loadInstrument(pluginName))
+				Instrument* inst = isSubPlugin
+					? track->loadInstrument(pluginName, &subKey)
+					: track->loadInstrument(pluginName);
+				if (inst)
 				{
 					populateControlsAndDefaults(inst, inst, controlsTag, defaultMap);
 				}
@@ -3533,7 +3790,7 @@ int CodepositorCli::cmdDescribePlugin(const QStringList& rawArgs)
 		else if (info.descriptor->type == Plugin::Type::Effect)
 		{
 			EffectChain fxChain(nullptr);
-			Effect* eff = Effect::instantiate(pluginName, &fxChain, nullptr);
+			Effect* eff = Effect::instantiate(pluginName, &fxChain, isSubPlugin ? &subKey : nullptr);
 			if (eff && eff->isOkay() && eff->controls())
 			{
 				EffectControls* ctrls = eff->controls();
@@ -3569,9 +3826,12 @@ int CodepositorCli::cmdDescribePlugin(const QStringList& rawArgs)
 			YAML::Node snippet(YAML::NodeType::Map);
 			if (info.descriptor->type == Plugin::Type::Instrument)
 			{
-				snippet["name"] = info.descriptor->displayName ? info.descriptor->displayName : info.descriptor->name;
+				snippet["name"] = isSubPlugin && out["display_name"]
+					? out["display_name"]
+					: YAML::Node(info.descriptor->displayName ? info.descriptor->displayName : info.descriptor->name);
 				snippet["type"] = "instrument";
 				snippet["instrument"] = info.descriptor->name;
+				if (isSubPlugin && out["plugin_key"]) { snippet["plugin_key"] = out["plugin_key"]; }
 				snippet["vol"] = 75;
 				snippet["mixer_channel"] = 0;
 				YAML::Node params(YAML::NodeType::Map);
@@ -3584,6 +3844,7 @@ int CodepositorCli::cmdDescribePlugin(const QStringList& rawArgs)
 				effEntry["name"] = info.descriptor->name;
 				effEntry["on"] = true;
 				effEntry["wet"] = 1.0;
+				if (isSubPlugin && out["plugin_key"]) { effEntry["plugin_key"] = out["plugin_key"]; }
 				if (!controlsTag.isEmpty())
 				{
 					YAML::Node ctrl(YAML::NodeType::Map);
@@ -3614,7 +3875,7 @@ int CodepositorCli::cmdDescribePlugin(const QStringList& rawArgs)
 	{
 		YAML::Node single;
 		QString errMsg;
-		const bool ok = describeSingle(args.first().trimmed().toLower(), single, errMsg);
+		const bool ok = describeSingle(args.first().trimmed(), single, errMsg);
 		Engine::destroy();
 		if (!ok)
 		{
@@ -3632,7 +3893,7 @@ int CodepositorCli::cmdDescribePlugin(const QStringList& rawArgs)
 	{
 		YAML::Node item;
 		QString errMsg;
-		if (!describeSingle(rawName.trimmed().toLower(), item, errMsg))
+		if (!describeSingle(rawName.trimmed(), item, errMsg))
 		{
 			Engine::destroy();
 			QTextStream err(stderr);
